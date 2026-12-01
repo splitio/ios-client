@@ -1,3 +1,7 @@
+3.8.3: (Dec 1, 2026)
+- Fixed prerequisite evaluation to include caller-supplied attributes.
+- Fixed event validation to validate the actual event type rather than the traffic type.
+
 3.8.2: (Nov 19, 2026)
 - Improved the time to SDK_READY_FROM_CACHE when loading a large cached rollout plan, especially when several factories are created at once.
 
