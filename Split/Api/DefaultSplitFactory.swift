@@ -190,7 +190,7 @@ extension DefaultSplitFactory {
             }
             
             // 4. Save Pins
-            GlobalSecureStorage.shared.set(item: pinningConfig.pins, for: .pinsConfig(params.apiKey))
+            CertificatePinningPersistence.set(pinningConfig.pins, for: .pinsConfig(params.apiKey), storage: GlobalSecureStorage.shared)
         }
     }
 }

@@ -124,3 +124,19 @@ class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
     }
 
 }
+
+enum CertificatePinningPersistence {
+    private static let queue = DispatchQueue(label: "io.split.certificate-pin-persistence")
+
+    static func set(_ pins: [CredentialPin], for key: SecureItem, storage: KeyValueStorage) {
+        queue.async {
+            storage.set(item: pins, for: key)
+        }
+    }
+
+    static func get(for key: SecureItem, storage: KeyValueStorage) -> [CredentialPin]? {
+        queue.sync {
+            storage.get(item: key, type: [CredentialPin].self)
+        }
+    }
+}
