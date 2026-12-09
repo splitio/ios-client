@@ -366,6 +366,122 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
         wait(for: [taskExp], timeout: 1)
     }
     
+    func testEventAlreadyTriggeredTransitionsForEverySplitEvent() {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        eventManager.start()
+
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyFromCache))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReady))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyTimedOut))
+
+        notifyCachePrerequisites(eventManager)
+        XCTAssertEqual(drainQueue(named: "processQueue", from: eventManager), .success)
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReadyFromCache))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReady))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyTimedOut))
+
+        notifyReadyPrerequisites(eventManager)
+        XCTAssertEqual(drainQueue(named: "processQueue", from: eventManager), .success)
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReadyFromCache))
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReady))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyTimedOut))
+
+        eventManager.notifyInternalEvent(.splitsUpdated)
+        XCTAssertEqual(drainQueue(named: "processQueue", from: eventManager), .success)
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReadyFromCache))
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReady))
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyTimedOut))
+        eventManager.stop()
+
+        let timeoutManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                        timeChecker: TimeChecker.forTesting())
+        timeoutManager.start()
+        timeoutManager.notifyInternalEvent(.sdkReadyTimeoutReached)
+        XCTAssertEqual(drainQueue(named: "processQueue", from: timeoutManager), .success)
+        XCTAssertFalse(timeoutManager.eventAlreadyTriggered(event: .sdkReadyFromCache))
+        XCTAssertFalse(timeoutManager.eventAlreadyTriggered(event: .sdkReady))
+        XCTAssertFalse(timeoutManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertTrue(timeoutManager.eventAlreadyTriggered(event: .sdkReadyTimedOut))
+        timeoutManager.stop()
+    }
+
+    func testEventSubscriptionOrderingAndMaximumTriggerCounts() {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        eventManager.start()
+
+        let callbacks = EventCallbackRecorder()
+        let cacheExp = XCTestExpectation(description: "cache callback")
+        let readyExp = XCTestExpectation(description: "ready callback")
+        let updateExp = XCTestExpectation(description: "update callbacks")
+        cacheExp.expectedFulfillmentCount = 1
+        readyExp.expectedFulfillmentCount = 1
+        updateExp.expectedFulfillmentCount = 8
+
+        eventManager.register(event: .sdkReadyFromCache,
+                              task: SplitEventActionTask(action: {
+                                  callbacks.record("cache")
+                                  cacheExp.fulfill()
+                              }, event: .sdkReadyFromCache, runInBackground: false, queue: nil))
+        eventManager.register(event: .sdkReady,
+                              task: SplitEventActionTask(action: {
+                                  callbacks.record("ready")
+                                  readyExp.fulfill()
+                              }, event: .sdkReady, runInBackground: false, queue: nil))
+        eventManager.register(event: .sdkUpdated,
+                              task: SplitEventActionTask(action: {
+                                  callbacks.record("update")
+                                  updateExp.fulfill()
+                              }, event: .sdkUpdated, runInBackground: false, queue: nil))
+        XCTAssertEqual(drainQueue(named: "processQueue", from: eventManager), .success)
+        XCTAssertEqual(drainQueue(named: "dataAccessQueue", from: eventManager), .success)
+
+        notifyCachePrerequisites(eventManager)
+        notifyReadyPrerequisites(eventManager)
+        for _ in 0..<2 {
+            notifyCachePrerequisites(eventManager)
+            notifyReadyPrerequisites(eventManager)
+        }
+        // Two repeated ready sequences produce six updates; two more updates produce eight total.
+        eventManager.notifyInternalEvent(.splitsUpdated)
+        eventManager.notifyInternalEvent(.mySegmentsUpdated)
+
+        XCTAssertEqual(drainQueue(named: "processQueue", from: eventManager), .success)
+        wait(for: [cacheExp, readyExp, updateExp], timeout: expectationTimeOut)
+        XCTAssertEqual(callbacks.values(), ["cache", "ready", "update", "update", "update",
+                                            "update", "update", "update", "update", "update"])
+        XCTAssertEqual(callbacks.count("cache"), 1)
+        XCTAssertEqual(callbacks.count("ready"), 1)
+        XCTAssertEqual(callbacks.count("update"), 8)
+        eventManager.stop()
+
+        let timeoutManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                        timeChecker: TimeChecker.forTesting())
+        timeoutManager.start()
+        let timeoutCallbacks = EventCallbackRecorder()
+        let timeoutExp = XCTestExpectation(description: "timeout callback")
+        timeoutExp.expectedFulfillmentCount = 1
+        timeoutManager.register(event: .sdkReadyTimedOut,
+                                task: SplitEventActionTask(action: {
+                                    timeoutCallbacks.record("timeout")
+                                    timeoutExp.fulfill()
+                                }, event: .sdkReadyTimedOut, runInBackground: false, queue: nil))
+        XCTAssertEqual(drainQueue(named: "processQueue", from: timeoutManager), .success)
+        XCTAssertEqual(drainQueue(named: "dataAccessQueue", from: timeoutManager), .success)
+        timeoutManager.notifyInternalEvent(.sdkReadyTimeoutReached)
+        timeoutManager.notifyInternalEvent(.sdkReadyTimeoutReached)
+        XCTAssertEqual(drainQueue(named: "processQueue", from: timeoutManager), .success)
+        wait(for: [timeoutExp], timeout: expectationTimeOut)
+        XCTAssertEqual(timeoutCallbacks.values(), ["timeout"])
+        XCTAssertEqual(timeoutCallbacks.count("timeout"), 1)
+        timeoutManager.stop()
+    }
+
     func testEventAlreadyTriggeredDoesNotWaitForProcessQueue() {
         let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
                                                       timeChecker: TimeChecker.forTesting())
@@ -408,13 +524,106 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
                        "The caller must complete after releasing the process queue")
     }
 
+    func testEventAlreadyTriggeredDoesNotWaitForDataAccessQueue() {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        eventManager.start()
+
+        let dataAccessQueue = Mirror(reflecting: eventManager).children
+            .first { $0.label == "dataAccessQueue" }?.value as? DispatchQueue
+        XCTAssertNotNil(dataAccessQueue, "The events manager data-access queue must exist")
+        guard let dataAccessQueue = dataAccessQueue else {
+            eventManager.stop()
+            return
+        }
+
+        let dataAccessQueueStarted = DispatchSemaphore(value: 0)
+        let releaseDataAccessQueue = DispatchSemaphore(value: 0)
+        let cleanupGroup = DispatchGroup()
+        dataAccessQueue.async(group: cleanupGroup) {
+            dataAccessQueueStarted.signal()
+            _ = releaseDataAccessQueue.wait(timeout: .now() + 10)
+        }
+        XCTAssertEqual(dataAccessQueueStarted.wait(timeout: .now() + 5), .success,
+                       "The data-access queue block must start")
+
+        let callerReturned = DispatchSemaphore(value: 0)
+        let callerResult = Atomic<Bool?>(nil)
+        let workerQueue = DispatchQueue(label: "test-event-already-triggered-data-access-caller")
+        workerQueue.async(group: cleanupGroup) {
+            callerResult.set(eventManager.eventAlreadyTriggered(event: .sdkReady))
+            callerReturned.signal()
+        }
+
+        let callerReturnResult = callerReturned.wait(timeout: .now() + 1)
+        releaseDataAccessQueue.signal()
+        let cleanupResult = cleanupGroup.wait(timeout: .now() + 5)
+        eventManager.stop()
+
+        XCTAssertEqual(callerReturnResult, .success,
+                       "eventAlreadyTriggered must return while the data-access queue is occupied")
+        XCTAssertEqual(cleanupResult, .success,
+                       "The occupied queue and caller must complete after releasing the data-access queue")
+        XCTAssertEqual(callerResult.value, false)
+    }
+
     // MARK: Helpers
+    private func notifyCachePrerequisites(_ eventManager: DefaultSplitEventsManager) {
+        eventManager.notifyInternalEvent(.mySegmentsLoadedFromCache)
+        eventManager.notifyInternalEvent(.myLargeSegmentsLoadedFromCache)
+        eventManager.notifyInternalEvent(.splitsLoadedFromCache)
+        eventManager.notifyInternalEvent(.attributesLoadedFromCache)
+    }
+
+    private func notifyReadyPrerequisites(_ eventManager: DefaultSplitEventsManager) {
+        eventManager.notifyInternalEvent(.mySegmentsUpdated)
+        eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
+        eventManager.notifyInternalEvent(.splitsUpdated)
+    }
+
+    private func drainQueue(named queueName: String,
+                            from eventManager: DefaultSplitEventsManager) -> DispatchTimeoutResult {
+        guard let queue = Mirror(reflecting: eventManager).children
+            .first(where: { $0.label == queueName })?.value as? DispatchQueue else {
+            XCTFail("The events manager \(queueName) must exist")
+            return .timedOut
+        }
+        let drained = DispatchSemaphore(value: 0)
+        queue.async {
+            drained.signal()
+        }
+        return drained.wait(timeout: .now() + 5)
+    }
+
     func currentTimestamp() -> Int {
         return Int(Date().unixTimestamp())
     }
 
     func sdkTask(exp: XCTestExpectation) -> TestTask {
         TestTask(exp: exp)
+    }
+}
+
+private final class EventCallbackRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var callbacks = [String]()
+
+    func record(_ callback: String) {
+        lock.lock()
+        callbacks.append(callback)
+        lock.unlock()
+    }
+
+    func values() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return callbacks
+    }
+
+    func count(_ callback: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return callbacks.filter { $0 == callback }.count
     }
 }
 

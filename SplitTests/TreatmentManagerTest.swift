@@ -493,6 +493,96 @@ class TreatmentManagerTest: XCTestCase {
         XCTAssertNotNil(impression?.properties, "Properties should be included in the impression")
     }
 
+    func testConcurrentTreatmentEvaluationAndSdkReadyEventProcessing() {
+        let iterationCount = 10
+        let workerCount = 8
+        let treatmentCallsPerWorker = 50
+        let sequencePairsPerIteration = 25
+        let timeoutMarker = "ISSUE_66_POST_FIX_TIMEOUT"
+        let queue = DispatchQueue(label: "TreatmentManagerTest.issue66.postFix", attributes: .concurrent)
+
+        for iteration in 0..<iterationCount {
+            let eventsManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                          timeChecker: TimeChecker.forTesting())
+            let evaluator = DefaultEvaluator(splitsStorage: storageContainer.splitsStorage,
+                                             mySegmentsStorage: storageContainer.mySegmentsStorage,
+                                             myLargeSegmentsStorage: storageContainer.myLargeSegmentsStorage,
+                                             fallbackTreatmentsCalculator: DefaultFallbackTreatmentsCalculatorStub())
+            let flagSetsValidator = FlagSetsValidatorMock()
+            flagSetsValidator.validateOnEvaluatioResults = ["set1", "set2", "set3", "set5", "set10", "set20"]
+            let treatmentManager = DefaultTreatmentManager(
+                evaluator: evaluator,
+                key: Key(matchingKey: "the_key", bucketingKey: nil),
+                splitConfig: SplitClientConfig(),
+                eventsManager: eventsManager,
+                impressionLogger: TreatmentManagerStressImpressionLogger(),
+                telemetryProducer: nil,
+                storageContainer: storageContainer,
+                flagSetsValidator: flagSetsValidator,
+                keyValidator: DefaultKeyValidator(),
+                splitValidator: DefaultSplitValidator(splitsStorage: splitsStorage),
+                validationLogger: DefaultValidationMessageLogger(),
+                propertyValidator: propertyValidator,
+                fallbackTreatmentsCalculator: DefaultFallbackTreatmentsCalculatorStub())
+
+            eventsManager.start()
+            let processQueue = Mirror(reflecting: eventsManager).children
+                .first { $0.label == "processQueue" }?.value as? DispatchQueue
+            XCTAssertNotNil(processQueue, "The events manager process queue must exist")
+            guard let processQueue = processQueue else {
+                eventsManager.stop()
+                return
+            }
+
+            let submissionGroup = DispatchGroup()
+            let eventsProcessed = DispatchSemaphore(value: 0)
+            for _ in 0..<workerCount {
+                queue.async(group: submissionGroup) {
+                    for _ in 0..<treatmentCallsPerWorker {
+                        _ = treatmentManager.getTreatment("FACUNDO_TEST", attributes: nil)
+                    }
+                }
+            }
+
+            queue.async(group: submissionGroup) {
+                for _ in 0..<sequencePairsPerIteration {
+                    eventsManager.notifyInternalEvent(.mySegmentsLoadedFromCache)
+                    eventsManager.notifyInternalEvent(.myLargeSegmentsLoadedFromCache)
+                    eventsManager.notifyInternalEvent(.splitsLoadedFromCache)
+                    eventsManager.notifyInternalEvent(.attributesLoadedFromCache)
+                    eventsManager.notifyInternalEvent(.mySegmentsUpdated)
+                    eventsManager.notifyInternalEvent(.myLargeSegmentsUpdated)
+                    eventsManager.notifyInternalEvent(.splitsUpdated)
+                }
+                processQueue.async {
+                    eventsProcessed.signal()
+                }
+            }
+
+            let submissionResult = submissionGroup.wait(timeout: .now() + 15)
+            if submissionResult == .timedOut {
+                let message = "\(timeoutMarker) phase=submission iteration=\(iteration)"
+                print(message)
+                eventsManager.stop()
+                XCTFail(message)
+                return
+            }
+
+            let processingResult = eventsProcessed.wait(timeout: .now() + 15)
+            if processingResult == .timedOut {
+                let message = "\(timeoutMarker) phase=processing iteration=\(iteration)"
+                print(message)
+                eventsManager.stop()
+                XCTFail(message)
+                return
+            }
+
+            XCTAssertTrue(eventsManager.eventAlreadyTriggered(event: .sdkReady))
+            XCTAssertEqual(treatmentManager.getTreatment("FACUNDO_TEST", attributes: nil), "off")
+            eventsManager.stop()
+        }
+    }
+
     func assertControl(splitList: [String], treatment: String, treatmentList: [String:String], splitResult: SplitResult?, splitResultList: [String:SplitResult]) {
         XCTAssertEqual(SplitConstants.control, treatment)
 
@@ -558,4 +648,8 @@ class TreatmentManagerTest: XCTestCase {
                 "att3": 1,
                 "att4": ["a", "b", "c"]]
     }
+}
+
+private final class TreatmentManagerStressImpressionLogger: ImpressionLogger, Sendable {
+    func pushImpression(impression: DecoratedImpression) {}
 }
