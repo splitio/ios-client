@@ -394,7 +394,8 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(drainQueue(named: "processQueue", from: eventManager), .success)
         XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReadyFromCache))
         XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReady))
-        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkUpdated))
+        XCTAssertEqual(eventManager.executionTimes(for: SplitEvent.sdkUpdated.toString()), -1)
         XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyTimedOut))
         eventManager.stop()
 
