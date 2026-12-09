@@ -1655,6 +1655,7 @@
 		C53F3C472DCB956900655753 /* SplitsSyncHelperTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C53F3C462DCB956900655753 /* SplitsSyncHelperTest.swift */; };
 		C53F3C4F2DCD112400655753 /* RuleBasedSegmentChangeProcessorStub.swift in Sources */ = {isa = PBXBuildFile; fileRef = C53F3C4E2DCD110700655753 /* RuleBasedSegmentChangeProcessorStub.swift */; };
 		C55E82D92EE8E8A300777A06 /* CertificatePinningIntegrationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C55E82D72EE8E8A300777A06 /* CertificatePinningIntegrationTest.swift */; };
+		C55E82DA2EE8E8A300777A06 /* CertificatePinningIntegrationTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C55E82D72EE8E8A300777A06 /* CertificatePinningIntegrationTest.swift */; };
 		C58F33732BDAC4AC00D66549 /* split_unsupported_matcher.json in Resources */ = {isa = PBXBuildFile; fileRef = C58F33722BDAC4AC00D66549 /* split_unsupported_matcher.json */; };
 		C59110AE2F857E0300229EE9 /* ConcurrencyConnector.swift in Sources */ = {isa = PBXBuildFile; fileRef = C59110AD2F857E0300229EE9 /* ConcurrencyConnector.swift */; };
 		C59110AF2F857E0300229EE9 /* ConcurrencyConnector.swift in Sources */ = {isa = PBXBuildFile; fileRef = C59110AD2F857E0300229EE9 /* ConcurrencyConnector.swift */; };
@@ -6704,6 +6705,7 @@
 				5B3C164D2ED76BAD0068D623 /* SingleSyncTest.swift in Sources */,
 				5B3C164E2ED76BAD0068D623 /* SplitManagerStub.swift in Sources */,
 				5B3C164F2ED76BAD0068D623 /* MySegmentsSyncWorkerFactoryStub.swift in Sources */,
+				C55E82DA2EE8E8A300777A06 /* CertificatePinningIntegrationTest.swift in Sources */,
 				5B3C16502ED76BAD0068D623 /* SseHandlerTest.swift in Sources */,
 				5B3C16512ED76BAD0068D623 /* PersistentEventsStorageTest.swift in Sources */,
 				5B3C16522ED76BAD0068D623 /* MySegmentsStorageTests.swift in Sources */,
