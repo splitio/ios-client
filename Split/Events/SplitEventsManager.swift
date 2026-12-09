@@ -23,7 +23,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     private var sdkReadyTimeStart: Int64
 
     private var subscriptions = [SplitEvent: [SplitEventTask]]()
-    private var executionTimes: [String: Int]
+    private var executionTimes: Atomic<[String: Int]>
     private var triggered: [SplitInternalEventWithMetadata]
     private let processQueue: DispatchQueue
     private let dataAccessQueue: DispatchQueue
@@ -38,7 +38,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
         self.sdkReadyTimeStart = Date().unixTimestampInMiliseconds()
         self.readingRefreshTime = 300
         self.triggered = [SplitInternalEventWithMetadata]()
-        self.executionTimes = [String: Int]()
+        self.executionTimes = Atomic([String: Int]())
         registerMaxAllowedExecutionTimesPerEvent()
 
         if config.sdkReadyTimeOut > 0 {
@@ -85,11 +85,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     }
 
     func eventAlreadyTriggered(event: SplitEvent) -> Bool {
-        var isTriggered = false
-        processQueue.sync {
-            isTriggered = self.isTriggered(external: event)
-        }
-        return isTriggered
+        return executionTimes(for: event.toString()) == 0
     }
 
     func stop() {
@@ -108,10 +104,10 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
      */
     private func registerMaxAllowedExecutionTimesPerEvent() {
 
-        executionTimes = [ SplitEvent.sdkReady.toString(): 1,
-                           SplitEvent.sdkUpdated.toString(): -1,
-                           SplitEvent.sdkReadyFromCache.toString(): 1,
-                           SplitEvent.sdkReadyTimedOut.toString(): 1]
+        executionTimes.set([ SplitEvent.sdkReady.toString(): 1,
+                             SplitEvent.sdkUpdated.toString(): -1,
+                             SplitEvent.sdkReadyFromCache.toString(): 1,
+                             SplitEvent.sdkReadyTimedOut.toString(): 1])
     }
 
     private func isRunning() -> Bool {
@@ -175,15 +171,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
 
     // MARK: Helper functions
     func isTriggered(external event: SplitEvent) -> Bool {
-        var triggered = false
-        dataAccessQueue.sync {
-            if let times = executionTimes[event.toString()] {
-                triggered = (times == 0)
-            } else {
-                triggered = false
-            }
-        }
-        return triggered
+        return eventAlreadyTriggered(event: event)
     }
 
     private func triggerSdkReadyIfNeeded(_ metadata: SdkReadyMetadata) {
@@ -264,11 +252,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
 
     // MARK: Safe Data Access
     func executionTimes(for eventName: String) -> Int? {
-        var times: Int?
-        dataAccessQueue.sync {
-            times = executionTimes[eventName]
-        }
-        return times
+        return executionTimes.value[eventName]
     }
 
     func subscribe(task: SplitEventTask, to event: SplitEvent) {
@@ -289,8 +273,8 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     }
 
     private func updateExecutionTimes(for eventName: String, count: Int) {
-        dataAccessQueue.sync {
-            self.executionTimes[eventName] = count
+        executionTimes.mutate { times in
+            times[eventName] = count
         }
     }
 }
