@@ -366,6 +366,48 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
         wait(for: [taskExp], timeout: 1)
     }
     
+    func testEventAlreadyTriggeredDoesNotWaitForProcessQueue() {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        eventManager.start()
+
+        let processQueue = Mirror(reflecting: eventManager).children
+            .first { $0.label == "processQueue" }?.value as? DispatchQueue
+        XCTAssertNotNil(processQueue, "The events manager process queue must exist")
+        guard let processQueue = processQueue else {
+            eventManager.stop()
+            return
+        }
+
+        let processQueueStarted = DispatchSemaphore(value: 0)
+        let releaseProcessQueue = DispatchSemaphore(value: 0)
+        processQueue.async {
+            processQueueStarted.signal()
+            _ = releaseProcessQueue.wait(timeout: .now() + 10)
+        }
+        XCTAssertEqual(processQueueStarted.wait(timeout: .now() + 5), .success,
+                       "The process queue block must start")
+
+        let callerReturned = DispatchSemaphore(value: 0)
+        let callerCompleted = DispatchSemaphore(value: 0)
+        let workerQueue = DispatchQueue(label: "test-event-already-triggered-caller")
+        workerQueue.async {
+            _ = eventManager.eventAlreadyTriggered(event: .sdkReady)
+            callerReturned.signal()
+            callerCompleted.signal()
+        }
+
+        let callerReturnResult = callerReturned.wait(timeout: .now() + 1)
+        releaseProcessQueue.signal()
+        let callerCompletionResult = callerCompleted.wait(timeout: .now() + 5)
+        eventManager.stop()
+
+        XCTAssertEqual(callerReturnResult, .success,
+                       "eventAlreadyTriggered must return while the process queue is occupied")
+        XCTAssertEqual(callerCompletionResult, .success,
+                       "The caller must complete after releasing the process queue")
+    }
+
     // MARK: Helpers
     func currentTimestamp() -> Int {
         return Int(Date().unixTimestamp())
