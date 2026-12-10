@@ -228,6 +228,26 @@ class ByKeyFacadeTest: XCTestCase {
         }
     }
 
+    func testLoadAttributesFromCacheNotifiesAfterLoad() {
+        let key = buildKey(0)
+        let group = componentGroups[key]!
+        let recorder = AttributeLoadingOrderRecorder()
+        let attributesLoaded = expectation(description: "Attributes loaded notification")
+        stub(group.attributesStorage).loadLocalCallback = {
+            recorder.record("load")
+        }
+        stub(group.eventsManager).notifyInternalEventCallback = { event in
+            guard case .attributesLoadedFromCache = event else { return }
+            recorder.record("attributesLoadedFromCache")
+            attributesLoaded.fulfill()
+        }
+
+        byKeyFacade.loadAttributesFromCache(forKey: key.matchingKey)
+
+        wait(for: [attributesLoaded], timeout: 1)
+        XCTAssertEqual(recorder.events, ["load", "attributesLoadedFromCache"])
+    }
+
     private func setupTest(_ test: (Key) -> Void) {
         for i in 0..<5 {
             test(buildKey(i))
@@ -266,6 +286,23 @@ class ByKeyFacadeTest: XCTestCase {
 
     private func buildMapKey(key: Key, function: String) -> String {
         return "\(key.matchingKey)_\(function)"
+    }
+}
+
+private final class AttributeLoadingOrderRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedEvents = [String]()
+
+    var events: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedEvents
+    }
+
+    func record(_ event: String) {
+        lock.lock()
+        recordedEvents.append(event)
+        lock.unlock()
     }
 }
 

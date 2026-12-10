@@ -10,6 +10,9 @@ import Foundation
 
 import XCTest
 @testable import Split
+#if SWIFT_PACKAGE || SPLIT_MODULAR
+@testable import SplitConcurrency
+#endif
 
 class AttributesStorageTests: XCTestCase {
 
@@ -254,6 +257,53 @@ class AttributesStorageTests: XCTestCase {
         }
     }
 
+    func testLoadLocalSerializesCurrentValueCaptureAndMergeWithUpdates() {
+        let userKey = self.userKey
+        let persistentStorage = ControlledPersistentAttributesStorage(
+            storedAttributes: [userKey: ["storedOnly": "stored"]])
+        let inMemoryAttributes = CurrentValueCaptureSynchronizedDictionary()
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: persistentStorage,
+                                               timeChecker: TimeChecker.forTesting(),
+                                               inMemoryAttributes: inMemoryAttributes)
+        let loadGroup = DispatchGroup()
+        let updateGroup = DispatchGroup()
+        let updateStarted = DispatchSemaphore(value: 0)
+        defer {
+            inMemoryAttributes.releaseCurrentValueCapture()
+            _ = updateGroup.wait(timeout: .now() + 15)
+            _ = loadGroup.wait(timeout: .now() + 15)
+        }
+
+        DispatchQueue.global().async(group: loadGroup) {
+            storage.loadLocal(forKey: userKey)
+        }
+        let captureResult = inMemoryAttributes.currentValueCaptured.wait(timeout: .now() + 10)
+        XCTAssertEqual(captureResult, .success, "Load completion must capture current values")
+        guard captureResult == .success else {
+            return
+        }
+
+        DispatchQueue.global().async(group: updateGroup) {
+            updateStarted.signal()
+            storage.set(value: "application", name: "applicationOnly", forKey: userKey)
+        }
+        XCTAssertEqual(updateStarted.wait(timeout: .now() + 10), .success,
+                       "The application update must start while current-value capture is paused")
+        XCTAssertEqual(updateGroup.wait(timeout: .now() + 0.5), .timedOut,
+                       "The application update must wait for load completion to leave its critical section")
+
+        inMemoryAttributes.releaseCurrentValueCapture()
+        XCTAssertEqual(loadGroup.wait(timeout: .now() + 15), .success,
+                       "Load completion must finish after current-value capture is released")
+        XCTAssertEqual(updateGroup.wait(timeout: .now() + 15), .success,
+                       "The application update must finish after load completion")
+
+        let attributes = storage.getAll(forKey: userKey)
+        XCTAssertEqual(attributes.count, 2)
+        XCTAssertEqual(attributes["storedOnly"] as? String, "stored")
+        XCTAssertEqual(attributes["applicationOnly"] as? String, "application")
+    }
+
     func testLaterLoadLocalDoesNotReplaceNewerInMemoryAttributes() {
         let persistentStorage = ControlledPersistentAttributesStorage(storedAttributes: [
             userKey: [
@@ -281,6 +331,39 @@ class AttributesStorageTests: XCTestCase {
 
     override func tearDown() {
 
+    }
+}
+
+private final class CurrentValueCaptureSynchronizedDictionary: SynchronizedDictionaryComposed<String, String>, @unchecked Sendable {
+    let currentValueCaptured = DispatchSemaphore(value: 0)
+    private let currentValueCaptureRelease = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var shouldPauseAtCapture = true
+    private var captureReleased = false
+
+    override func values(forKey key: String) -> [String: Any]? {
+        let currentValues = super.values(forKey: key)
+        lock.lock()
+        let shouldPause = shouldPauseAtCapture
+        shouldPauseAtCapture = false
+        lock.unlock()
+
+        if shouldPause {
+            currentValueCaptured.signal()
+            _ = currentValueCaptureRelease.wait(timeout: .now() + 20)
+        }
+        return currentValues
+    }
+
+    func releaseCurrentValueCapture() {
+        lock.lock()
+        if captureReleased {
+            lock.unlock()
+            return
+        }
+        captureReleased = true
+        lock.unlock()
+        currentValueCaptureRelease.signal()
     }
 }
 

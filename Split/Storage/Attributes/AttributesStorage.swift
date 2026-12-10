@@ -26,9 +26,11 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
     private let timeChecker: TimeChecker
     private let inMemoryUpdateQueue = DispatchQueue(label: "split-attributes-storage-update")
 
-    init(persistentAttributesStorage: PersistentAttributesStorage? = nil, timeChecker: TimeChecker) {
+    init(persistentAttributesStorage: PersistentAttributesStorage? = nil,
+         timeChecker: TimeChecker,
+         inMemoryAttributes: SynchronizedDictionaryComposed<String, String> = SynchronizedDictionaryComposed()) {
         persistentStorage = persistentAttributesStorage
-        inMemoryAttributes = SynchronizedDictionaryComposed()
+        self.inMemoryAttributes = inMemoryAttributes
         self.timeChecker = timeChecker
     }
 
