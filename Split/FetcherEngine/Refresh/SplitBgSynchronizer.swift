@@ -75,8 +75,7 @@ import Foundation
                     return
                 }
                 for item in syncList.values {
-                    let pins = self.globalStorage.get(item: .pinsConfig(item.apiKey), 
-                                                      type: [CredentialPin].self)
+                    let pins = self.pinnedCredentials(for: item.apiKey)
                     do {
                         // TODO: Create BGSyncExecutor using a factory to allow testing
                         let executor = try BackgroundSyncExecutor(prefix: item.prefix,
@@ -122,6 +121,10 @@ import Foundation
                 print("Could not schedule Split background sync task: \(error)")
             }
         }
+    }
+
+    func pinnedCredentials(for apiKey: String) -> [CredentialPin]? {
+        CertificatePinningPersistence.get(for: .pinsConfig(apiKey), storage: globalStorage)
     }
 
     private func getSyncTaskMap() -> [String: SyncItem] {
