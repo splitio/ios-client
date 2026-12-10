@@ -87,6 +87,20 @@ class SplitClientTests: XCTestCase {
         }
     }
 
+    func testOnSdkReadyDoesNotExecuteCallbackForEventQueuedBeforeRegistration() {
+        assertQueuedOneTimeEventDoesNotExecuteLateCallback(event: .sdkReady) { eventsManager in
+            eventsManager.notifyInternalEvent(.mySegmentsUpdated)
+            eventsManager.notifyInternalEvent(.myLargeSegmentsUpdated)
+            eventsManager.notifyInternalEvent(.splitsUpdated)
+        }
+    }
+
+    func testOnSdkReadyTimedOutDoesNotExecuteCallbackForEventQueuedBeforeRegistration() {
+        assertQueuedOneTimeEventDoesNotExecuteLateCallback(event: .sdkReadyTimedOut) { eventsManager in
+            eventsManager.notifyInternalEvent(.sdkReadyTimeoutReached)
+        }
+    }
+
     func testAddEventListenerRegistersAllMetadataEvents() {
         let listener = SplitEventListenerAllEvents()
         client.addEventListener(listener: listener)
@@ -288,6 +302,81 @@ class SplitClientTests: XCTestCase {
     override func tearDown() {
     }
 
+    private func assertQueuedOneTimeEventDoesNotExecuteLateCallback(
+        event: SplitEvent,
+        queueEvent: (DefaultSplitEventsManager) -> Void
+    ) {
+        let config = SplitClientConfig()
+        let realEventsManager = DefaultSplitEventsManager(config: config,
+                                                          timeChecker: TimeChecker.forTesting())
+        let readinessRead = DispatchSemaphore(value: 0)
+        let eventsManager = ReadinessSignalingEventsManager(eventsManager: realEventsManager,
+                                                            readinessRead: readinessRead)
+        let localClient = DefaultSplitClient(config: config, key: key,
+                                             treatmentManager: treatmentManager, apiFacade: apiFacade,
+                                             storageContainer: storageContainer,
+                                             eventsManager: eventsManager,
+                                             eventsTracker: eventsTracker, clientManager: clientManager)
+        realEventsManager.start()
+
+        let processQueue = Mirror(reflecting: realEventsManager).children
+            .first { $0.label == "processQueue" }?.value as? DispatchQueue
+        XCTAssertNotNil(processQueue, "The events manager process queue must exist")
+        guard let processQueue = processQueue else {
+            realEventsManager.stop()
+            return
+        }
+
+        let processQueueStarted = DispatchSemaphore(value: 0)
+        let releaseProcessQueue = DispatchSemaphore(value: 0)
+        processQueue.async {
+            processQueueStarted.signal()
+            _ = releaseProcessQueue.wait(timeout: .now() + 10)
+        }
+        defer {
+            releaseProcessQueue.signal()
+            realEventsManager.stop()
+        }
+
+        XCTAssertEqual(processQueueStarted.wait(timeout: .now() + 5), .success,
+                       "The process queue block must start")
+        queueEvent(realEventsManager)
+        XCTAssertFalse(realEventsManager.eventAlreadyTriggered(event: event),
+                       "The one-time event must still be queued")
+
+        let callbackCount = Atomic<Int>(0)
+        let callbackQueue = DispatchQueue(label: "test-client-on-callback-\(event)")
+        let clientOnCompleted = DispatchSemaphore(value: 0)
+        DispatchQueue(label: "test-client-on-caller-\(event)").async {
+            localClient.on(event: event, queue: callbackQueue) {
+                callbackCount.mutate { $0 += 1 }
+            }
+            clientOnCompleted.signal()
+        }
+
+        let readinessReadResult = readinessRead.wait(timeout: .now() + 5)
+        releaseProcessQueue.signal()
+        let clientOnResult = clientOnCompleted.wait(timeout: .now() + 5)
+
+        let processQueueDrained = DispatchSemaphore(value: 0)
+        processQueue.async {
+            processQueueDrained.signal()
+        }
+        let processQueueDrainResult = processQueueDrained.wait(timeout: .now() + 5)
+
+        let callbackQueueDrained = DispatchSemaphore(value: 0)
+        callbackQueue.async {
+            callbackQueueDrained.signal()
+        }
+        let callbackQueueDrainResult = callbackQueueDrained.wait(timeout: .now() + 5)
+
+        XCTAssertEqual(readinessReadResult, .success, "The client must enter its readiness read")
+        XCTAssertEqual(clientOnResult, .success, "The client listener registration must complete")
+        XCTAssertEqual(processQueueDrainResult, .success, "The process queue must drain")
+        XCTAssertEqual(callbackQueueDrainResult, .success, "The callback queue must drain")
+        XCTAssertEqual(callbackCount.value, 0, "A late listener must not run for an already-queued one-time event")
+    }
+
     private func verifyProperties(in evaluationOptions: EvaluationOptions?) {
         XCTAssertNotNil(evaluationOptions, "evaluationOptions should be passed to TreatmentManager")
         XCTAssertNotNil(evaluationOptions?.properties, "properties should be passed in evaluationOptions")
@@ -328,6 +417,46 @@ class SplitClientTests: XCTestCase {
 
         // Verify properties were passed correctly
         verifyProperties(in: getEvaluationOptions(mockManager))
+    }
+}
+
+private final class ReadinessSignalingEventsManager: SplitEventsManager, @unchecked Sendable {
+    private let eventsManager: DefaultSplitEventsManager
+    private let readinessRead: DispatchSemaphore
+
+    init(eventsManager: DefaultSplitEventsManager, readinessRead: DispatchSemaphore) {
+        self.eventsManager = eventsManager
+        self.readinessRead = readinessRead
+    }
+
+    func register(event: SplitEvent, task: SplitEventTask) {
+        eventsManager.register(event: event, task: task)
+    }
+
+    func notifyInternalEvent(_ event: SplitInternalEvent) {
+        eventsManager.notifyInternalEvent(event)
+    }
+
+    func notifyInternalEvent(_ event: SplitInternalEventWithMetadata) {
+        eventsManager.notifyInternalEvent(event)
+    }
+
+    func start() {
+        eventsManager.start()
+    }
+
+    func stop() {
+        eventsManager.stop()
+    }
+
+    func eventAlreadyTriggered(event: SplitEvent) -> Bool {
+        readinessRead.signal()
+        return eventsManager.eventAlreadyTriggered(event: event)
+    }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        readinessRead.signal()
+        return eventsManager.eventAlreadyTriggeredForSync(event: event)
     }
 }
 
