@@ -171,7 +171,7 @@ class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
             if let existingPins,
                existingPins.elementsEqual(pins, by: pinsEqual) { return }
 
-            if existingJson != nil {
+            if result.status == noErr {
                 let resultCode = pinningKeychain.update(query, attributes: attributes)
                 Logger.d((resultCode == noErr ?
                             "Updated \(key)" :

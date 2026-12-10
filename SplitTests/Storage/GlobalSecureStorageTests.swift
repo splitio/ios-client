@@ -127,6 +127,25 @@ final class GlobalSecureStorageTests: XCTestCase, @unchecked Sendable {
         assertStoredPins(keychain.storedPins(for: key), equal: pins)
     }
 
+    func testUndecodableNonUTF8ExistingPinsUseUpdate() {
+        let pins = [CredentialPin(host: "undecodable-non-utf8.example.com",
+                                  hash: Data([0x58, 0x59, 0x5A]),
+                                  algo: .sha256)]
+        let (storage, keychain) = makeStorage()
+        let key = SecureItem.pinsConfig("undecodable-non-utf8")
+        keychain.seedRawData(Data([0xFF, 0xFE, 0xFD]), for: key)
+        keychain.clearLog()
+
+        writeAndDrain(pins, for: key, storage: storage)
+
+        XCTAssertEqual(keychain.count(.copy), 1)
+        XCTAssertEqual(keychain.count(.add), 0)
+        XCTAssertEqual(keychain.count(.update), 1)
+        XCTAssertEqual(keychain.count(.delete), 0)
+        XCTAssertFalse(keychain.errors.contains(errSecDuplicateItem))
+        assertStoredPins(keychain.storedPins(for: key), equal: pins)
+    }
+
     func testHostOnlyPinChangeUsesUpdate() {
         let oldPins = [CredentialPin(host: "old-host.example.com",
                                      hash: Data([0x60, 0x61]),
