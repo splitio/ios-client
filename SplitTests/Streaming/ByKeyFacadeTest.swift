@@ -182,9 +182,15 @@ class ByKeyFacadeTest: XCTestCase {
     }
 
     func testStartSyncForKey() {
+        let attributesLoaded = expectation(description: "Attributes loaded from cache")
+        attributesLoaded.expectedFulfillmentCount = 5
         setupTest { key in
+            stub(componentGroups[key]!.attributesStorage).loadLocalCallback = {
+                attributesLoaded.fulfill()
+            }
             byKeyFacade.startSync(forKey: key)
         }
+        wait(for: [attributesLoaded], timeout: 1)
 
         assertThis { keyNum, group in
             if keyNum < 5 {
@@ -192,15 +198,23 @@ class ByKeyFacadeTest: XCTestCase {
                 XCTAssertTrue(stub(group.mySegmentsSynchronizer).synchronizeMySegmentsCalled)
                 XCTAssertTrue(stub(group.attributesStorage).loadLocalCalled)
                 XCTAssertFalse(stub(group.mySegmentsSynchronizer).startPeriodicFetchingCalled)
+            } else {
+                XCTAssertFalse(stub(group.attributesStorage).loadLocalCalled)
             }
         }
     }
 
     func testStartSyncForKeyPolling() {
         byKeyFacade.startPeriodicSync()
+        let attributesLoaded = expectation(description: "Attributes loaded from cache")
+        attributesLoaded.expectedFulfillmentCount = 5
         setupTest { key in
+            stub(componentGroups[key]!.attributesStorage).loadLocalCallback = {
+                attributesLoaded.fulfill()
+            }
             byKeyFacade.startSync(forKey: key)
         }
+        wait(for: [attributesLoaded], timeout: 1)
 
         assertThis { keyNum, group in
             if keyNum < 5 {
@@ -208,6 +222,8 @@ class ByKeyFacadeTest: XCTestCase {
                 XCTAssertTrue(stub(group.mySegmentsSynchronizer).synchronizeMySegmentsCalled)
                 XCTAssertTrue(stub(group.attributesStorage).loadLocalCalled)
                 XCTAssertTrue(stub(group.mySegmentsSynchronizer).startPeriodicFetchingCalled)
+            } else {
+                XCTAssertFalse(stub(group.attributesStorage).loadLocalCalled)
             }
         }
     }

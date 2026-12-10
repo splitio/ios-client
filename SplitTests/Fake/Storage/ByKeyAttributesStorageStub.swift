@@ -30,9 +30,11 @@ class ByKeyAttributesStorageStub: ByKeyAttributesStorage, @unchecked Sendable {
     }
 
     var loadLocalCalled = false
+    var loadLocalCallback: (() -> Void)?
     func loadLocal() {
         loadLocalCalled = true
         attributesStorage.loadLocal(forKey: userKey)
+        loadLocalCallback?()
     }
 
     func set(_ attributes: [String : Any]) {

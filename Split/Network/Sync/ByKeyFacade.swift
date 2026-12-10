@@ -80,11 +80,13 @@ class DefaultByKeyFacade: ByKeyFacade, @unchecked Sendable {
     }
 
     func loadAttributesFromCache(forKey key: String) {
-        doInAll(forMatchingKey: key) { group in
-            group.attributesStorage.loadLocal()
-            group.eventsManager.notifyInternalEvent(.attributesLoadedFromCache)
+        DispatchQueue.general.async {
+            self.doInAll(forMatchingKey: key) { group in
+                group.attributesStorage.loadLocal()
+                group.eventsManager.notifyInternalEvent(.attributesLoadedFromCache)
+            }
+            self.timeChecker.logInterval("Time until attributes loaded from cache")
         }
-        timeChecker.logInterval("Time until attributes loaded from cache")
     }
 
     func startPeriodicSync() {
