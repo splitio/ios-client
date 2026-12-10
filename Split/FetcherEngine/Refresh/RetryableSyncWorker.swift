@@ -88,7 +88,7 @@ class BaseRetryableSyncWorker: RetryableSyncWorker, @unchecked Sendable {
     }
 
     func isSdkReadyTriggered() -> Bool {
-        return eventsManager.eventAlreadyTriggered(event: .sdkReady)
+        return eventsManager.eventAlreadyTriggeredForSync(event: .sdkReady)
     }
 
     func resetBackoffCounter() {

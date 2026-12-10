@@ -15,6 +15,7 @@ protocol SplitEventsManager: AnyObject, Sendable {
     func start()
     func stop()
     func eventAlreadyTriggered(event: SplitEvent) -> Bool
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool
 }
 
 class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
@@ -86,6 +87,10 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
 
     func eventAlreadyTriggered(event: SplitEvent) -> Bool {
         return executionTimes(for: event.toString()) == 0
+    }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        return processQueue.sync { self.executionTimes.value[event.toString()] == 0 }
     }
 
     func stop() {

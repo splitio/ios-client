@@ -74,7 +74,7 @@ class BasePeriodicSyncWorker: PeriodicSyncWorker, @unchecked Sendable {
     }
 
     func isSdkReadyFired() -> Bool {
-        return eventsManager.eventAlreadyTriggered(event: .sdkReady)
+        return eventsManager.eventAlreadyTriggeredForSync(event: .sdkReady)
     }
 
     func fetchFromRemote() {

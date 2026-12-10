@@ -87,4 +87,8 @@ class SplitEventsManagerMock: SplitEventsManager, @unchecked Sendable {
             return true
         }
     }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        return eventAlreadyTriggered(event: event)
+    }
 }

@@ -48,5 +48,9 @@ class SplitEventsManagerCoordinatorStub: SplitEventsManagerCoordinator, @uncheck
     func eventAlreadyTriggered(event: SplitEvent) -> Bool {
         return false
     }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        return eventAlreadyTriggered(event: event)
+    }
 }
 
