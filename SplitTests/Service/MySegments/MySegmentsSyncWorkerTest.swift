@@ -170,7 +170,6 @@ class MySegmentsSyncWorkerTest: XCTestCase {
             _ = releaseCoordinatorQueue.wait(timeout: .now() + 10)
         }
         let coordinatorQueueStartResult = coordinatorQueueStarted.wait(timeout: .now() + 5)
-        coordinator.notifyInternalEvent(.splitsUpdated)
 
         let syncHelper = SegmentsSyncHelperMock()
         syncHelper.results = [TestingHelper.segmentsSyncResult(msUpd: false, mlsUpd: false)]
@@ -199,7 +198,11 @@ class MySegmentsSyncWorkerTest: XCTestCase {
             workerResult.set(success)
             workerCompleted.signal()
         }
-        worker.start()
+        let producerQueue = DispatchQueue(label: "test-coordinator-no-change-producer")
+        producerQueue.async {
+            coordinator.notifyInternalEvent(.splitsUpdated)
+            worker.start()
+        }
 
         _ = readinessReturned.wait(timeout: .now() + 1)
         releaseCoordinatorQueue.signal()
@@ -339,13 +342,13 @@ class MySegmentsSyncWorkerTest: XCTestCase {
                 _ = releaseCoordinatorQueue.wait(timeout: .now() + 10)
             }
             let coordinatorQueueStartResult = coordinatorQueueStarted.wait(timeout: .now() + 5)
-            coordinator.notifyInternalEvent(.splitsUpdated)
 
             let readinessResult = Atomic<Bool?>(nil)
             let readinessReturned = DispatchSemaphore(value: 0)
             let readinessGroup = DispatchGroup()
             let workerQueue = DispatchQueue(label: "test-\(producer.rawValue)-readiness")
             workerQueue.async(group: readinessGroup) {
+                coordinator.notifyInternalEvent(.splitsUpdated)
                 let isReady: Bool
                 switch producer {
                 case .retryable:
