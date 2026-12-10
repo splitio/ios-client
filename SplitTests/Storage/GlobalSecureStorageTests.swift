@@ -78,7 +78,7 @@ final class GlobalSecureStorageTests: XCTestCase, @unchecked Sendable {
         for _ in 0..<8 {
             CertificatePinningPersistence.set(pins, for: key, storage: storage)
         }
-        drain(key, storage: storage)
+        XCTAssertTrue(keychain.waitForQuiescence(requiredCopies: 8))
 
         XCTAssertEqual(keychain.count(.copy), 8)
         XCTAssertEqual(keychain.count(.add), 1)
@@ -242,12 +242,20 @@ private enum KeychainOperation {
 }
 
 private final class OperationLogKeychain: CertificatePinningKeychain, @unchecked Sendable {
+    private struct Snapshot: Equatable {
+        let copyCount: Int
+        let operationCount: Int
+        let activeMutations: Int
+        let generation: Int
+    }
+
     private let lock = NSLock()
     private var values = [String: Data]()
     private var operations = [KeychainOperation]()
     private var operationErrors = [OSStatus]()
     private var activeMutations = 0
     private var maximumMutations = 0
+    private var operationGeneration = 0
 
     var errors: [OSStatus] {
         lock.lock()
@@ -265,6 +273,28 @@ private final class OperationLogKeychain: CertificatePinningKeychain, @unchecked
         lock.lock()
         defer { lock.unlock() }
         return operations.filter { $0 == operation }.count
+    }
+
+    func waitForQuiescence(requiredCopies: Int, timeout: TimeInterval = 5,
+                           quietInterval: TimeInterval = 0.05) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var previous: Snapshot?
+        var quietSince = Date()
+        while Date() < deadline {
+            let current = snapshot()
+            let now = Date()
+            if current != previous {
+                previous = current
+                quietSince = now
+            }
+            if current.copyCount >= requiredCopies,
+               current.activeMutations == 0,
+               now.timeIntervalSince(quietSince) >= quietInterval {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        return false
     }
 
     func clearLog() {
@@ -301,6 +331,7 @@ private final class OperationLogKeychain: CertificatePinningKeychain, @unchecked
         let account = self.account(query)
         lock.lock()
         operations.append(.copy)
+        operationGeneration += 1
         let data = values[account]
         lock.unlock()
         guard let data else {
@@ -373,9 +404,19 @@ private final class OperationLogKeychain: CertificatePinningKeychain, @unchecked
         return query[kSecAttrAccount as String] as? String ?? ""
     }
 
+    private func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return Snapshot(copyCount: operations.filter { $0 == .copy }.count,
+                        operationCount: operations.count,
+                        activeMutations: activeMutations,
+                        generation: operationGeneration)
+    }
+
     private func beginMutation(_ operation: KeychainOperation) {
         lock.lock()
         operations.append(operation)
+        operationGeneration += 1
         activeMutations += 1
         maximumMutations = max(maximumMutations, activeMutations)
         lock.unlock()
@@ -384,6 +425,7 @@ private final class OperationLogKeychain: CertificatePinningKeychain, @unchecked
     private func endMutation() {
         lock.lock()
         activeMutations -= 1
+        operationGeneration += 1
         lock.unlock()
     }
 }
