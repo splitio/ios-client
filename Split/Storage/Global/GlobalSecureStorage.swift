@@ -7,7 +7,36 @@
 //
 import Foundation
 
+class CertificatePinningKeychain {
+    func copyMatching(_ query: [String: Any]) -> (status: OSStatus, item: CFTypeRef?) {
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item)
+    }
+
+    @discardableResult
+    func add(_ query: [String: Any]) -> OSStatus {
+        return SecItemAdd(query as CFDictionary, nil)
+    }
+
+    @discardableResult
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    @discardableResult
+    func delete(_ query: [String: Any]) -> OSStatus {
+        return SecItemDelete(query as CFDictionary)
+    }
+}
+
 class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
+
+    private let pinningKeychain: CertificatePinningKeychain
+
+    init(pinningKeychain: CertificatePinningKeychain = CertificatePinningKeychain()) {
+        self.pinningKeychain = pinningKeychain
+    }
 
     #if swift(>=6.0)
         nonisolated(unsafe) private static let prodStorage: KeyValueStorage = GlobalSecureStorage()
@@ -99,6 +128,60 @@ class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
         set(item: "\(item)", for: key)
     }
 
+    func setPinsNow(_ pins: [CredentialPin], for key: SecureItem) {
+        do {
+            let json = try Json.encodeToJson(pins)
+            let itemName = key.toString()
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrAccount as String: itemName
+            ]
+            var readQuery = query
+            readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            readQuery[kSecReturnAttributes as String] = kCFBooleanTrue
+            readQuery[kSecReturnData as String] = kCFBooleanTrue
+
+            let result = pinningKeychain.copyMatching(readQuery)
+            var existingJson: String?
+            if result.status == noErr,
+               let dic = result.item as? [String: Any],
+               let data = dic[kSecValueData as String] as? Data {
+                existingJson = String(data: data, encoding: .utf8)
+            }
+
+            guard let itemData = json.data(using: String.Encoding.utf8) else {
+                Logger.e("Error saving text to Keychain")
+                return
+            }
+
+            let queryAdd: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrAccount as String: itemName,
+                kSecValueData as String: itemData,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            ]
+            let attributes: [String: Any] = [
+                kSecValueData as String: itemData
+            ]
+
+            if existingJson == json { return }
+
+            if existingJson != nil {
+                let resultCode = pinningKeychain.update(query, attributes: attributes)
+                Logger.d((resultCode == noErr ?
+                            "Updated \(key)" :
+                            "Could not update '\(key)': \(resultCode)"))
+            } else {
+                let resultCode = pinningKeychain.add(queryAdd)
+                Logger.d((resultCode == noErr ?
+                            "Updated \(key)" :
+                            "Could not update '\(key)': \(resultCode)"))
+            }
+        } catch {
+            Logger.e("Error parsing item \(key.toString())")
+        }
+    }
+
     func set(item: String, for key: SecureItem) {
 
         if getString(item: key) != nil {
@@ -130,7 +213,11 @@ enum CertificatePinningPersistence {
 
     static func set(_ pins: [CredentialPin], for key: SecureItem, storage: KeyValueStorage) {
         queue.async {
-            storage.set(item: pins, for: key)
+            if let secureStorage = storage as? GlobalSecureStorage {
+                secureStorage.setPinsNow(pins, for: key)
+            } else {
+                storage.set(item: pins, for: key)
+            }
         }
     }
 
