@@ -127,6 +127,112 @@ class MySegmentsSyncWorkerTest: XCTestCase {
         XCTAssertEqual(ServiceConstants.cacheControlNoCache, syncHelper.lastHeadersParam?[ServiceConstants.cacheControlHeader])
     }
 
+    func testNoChangeSyncDuringQueuedCoordinatorReadinessDoesNotEmitSdkUpdate() {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        let coordinator: MainSplitEventsManager? = MainSplitEventsManager()
+        XCTAssertNotNil(coordinator, "The real coordinator must be used")
+        guard let coordinator = coordinator else { return }
+        coordinator.add(eventManager, forKey: Key(matchingKey: "coordinator-fanout"))
+
+        let coordinatorQueue = reflectedQueue(named: "queue", from: coordinator)
+        let processQueue = reflectedQueue(named: "processQueue", from: eventManager)
+        let dataAccessQueue = reflectedQueue(named: "dataAccessQueue", from: eventManager)
+        XCTAssertNotNil(coordinatorQueue, "The coordinator queue must exist")
+        XCTAssertNotNil(processQueue, "The events manager process queue must exist")
+        XCTAssertNotNil(dataAccessQueue, "The events manager data-access queue must exist")
+        guard let coordinatorQueue = coordinatorQueue,
+              let processQueue = processQueue,
+              let dataAccessQueue = dataAccessQueue else {
+            coordinator.stop()
+            return
+        }
+
+        let callbacks = SyncProducerEventCallbackRecorder()
+        let callbackQueue = DispatchQueue(label: "test-coordinator-no-change-callbacks")
+        eventManager.register(event: .sdkUpdated,
+                              task: SplitEventActionTask(action: {
+                                  callbacks.record("update")
+                              }, event: .sdkUpdated, runInBackground: true, queue: callbackQueue))
+        let registrationProcessDrain = drain(processQueue)
+        let registrationDataDrain = drain(dataAccessQueue)
+        let registrationCallbackDrain = drain(callbackQueue)
+
+        eventManager.notifyInternalEvent(.mySegmentsUpdated)
+        eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
+        let prerequisitesDrain = drain(processQueue)
+
+        let coordinatorQueueStarted = DispatchSemaphore(value: 0)
+        let releaseCoordinatorQueue = DispatchSemaphore(value: 0)
+        let coordinatorQueueGroup = DispatchGroup()
+        coordinatorQueue.async(group: coordinatorQueueGroup) {
+            coordinatorQueueStarted.signal()
+            _ = releaseCoordinatorQueue.wait(timeout: .now() + 10)
+        }
+        let coordinatorQueueStartResult = coordinatorQueueStarted.wait(timeout: .now() + 5)
+        coordinator.notifyInternalEvent(.splitsUpdated)
+
+        let syncHelper = SegmentsSyncHelperMock()
+        syncHelper.results = [TestingHelper.segmentsSyncResult(msUpd: false, mlsUpd: false)]
+        let readinessReturned = DispatchSemaphore(value: 0)
+        let allowReadinessReturn = DispatchSemaphore(value: 0)
+        let readinessResult = Atomic<Bool?>(nil)
+        let worker: RetryableMySegmentsSyncWorker? = GatedReadinessWorker(
+            telemetryProducer: nil,
+            eventsManager: eventManager,
+            backoffCounter: BackoffCounterStub(),
+            avoidCache: false,
+            changeNumbers: changeNumbers,
+            syncHelper: syncHelper,
+            readinessResult: readinessResult,
+            readinessReturned: readinessReturned,
+            allowReadinessReturn: allowReadinessReturn)
+        XCTAssertNotNil(worker, "The real retryable membership worker must be used")
+        guard let worker = worker else {
+            releaseCoordinatorQueue.signal()
+            coordinator.stop()
+            return
+        }
+        let workerResult = Atomic<Bool?>(nil)
+        let workerCompleted = DispatchSemaphore(value: 0)
+        worker.completion = { success in
+            workerResult.set(success)
+            workerCompleted.signal()
+        }
+        worker.start()
+
+        _ = readinessReturned.wait(timeout: .now() + 1)
+        releaseCoordinatorQueue.signal()
+
+        let coordinatorDrain = drain(coordinatorQueue)
+        let readinessProcessDrain = drain(processQueue)
+        allowReadinessReturn.signal()
+        let workerCompletionResult = workerCompleted.wait(timeout: .now() + 5)
+        let finalProcessDrain = drain(processQueue)
+        let callbackDrain = drain(callbackQueue)
+        let coordinatorQueueCleanupResult = coordinatorQueueGroup.wait(timeout: .now() + 5)
+        coordinator.stop()
+        let stopCoordinatorDrain = drain(coordinatorQueue)
+        let stopDataDrain = drain(dataAccessQueue)
+
+        XCTAssertEqual(registrationProcessDrain, .success)
+        XCTAssertEqual(registrationDataDrain, .success)
+        XCTAssertEqual(registrationCallbackDrain, .success)
+        XCTAssertEqual(prerequisitesDrain, .success)
+        XCTAssertEqual(coordinatorQueueStartResult, .success)
+        XCTAssertEqual(workerCompletionResult, .success)
+        XCTAssertEqual(workerResult.value, true)
+        XCTAssertEqual(coordinatorDrain, .success)
+        XCTAssertEqual(readinessProcessDrain, .success)
+        XCTAssertEqual(finalProcessDrain, .success)
+        XCTAssertEqual(callbackDrain, .success)
+        XCTAssertEqual(coordinatorQueueCleanupResult, .success)
+        XCTAssertEqual(stopCoordinatorDrain, .success)
+        XCTAssertEqual(stopDataDrain, .success)
+        XCTAssertEqual(callbacks.values(), [])
+        XCTAssertEqual(callbacks.count("update"), 0)
+    }
+
     func testNoChangeSyncDuringQueuedReadinessDoesNotEmitSdkUpdate() {
         let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
                                                       timeChecker: TimeChecker.forTesting())
@@ -212,24 +318,28 @@ class MySegmentsSyncWorkerTest: XCTestCase {
             let coordinator = MainSplitEventsManager()
             coordinator.add(eventManager, forKey: Key(matchingKey: producer.rawValue))
 
-            eventManager.notifyInternalEvent(.mySegmentsUpdated)
-            eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
-            guard let processQueue = reflectedQueue(named: "processQueue", from: eventManager) else {
-                XCTFail("The events manager process queue must exist")
+            let coordinatorQueue = reflectedQueue(named: "queue", from: coordinator)
+            let processQueue = reflectedQueue(named: "processQueue", from: eventManager)
+            XCTAssertNotNil(coordinatorQueue, "\(producer.rawValue) coordinator queue must exist")
+            XCTAssertNotNil(processQueue, "\(producer.rawValue) process queue must exist")
+            guard let coordinatorQueue = coordinatorQueue, let processQueue = processQueue else {
                 coordinator.stop()
                 continue
             }
+
+            eventManager.notifyInternalEvent(.mySegmentsUpdated)
+            eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
             let prerequisitesDrain = drain(processQueue)
 
-            let processQueueStarted = DispatchSemaphore(value: 0)
-            let releaseProcessQueue = DispatchSemaphore(value: 0)
-            let processQueueGroup = DispatchGroup()
-            processQueue.async(group: processQueueGroup) {
-                processQueueStarted.signal()
-                _ = releaseProcessQueue.wait(timeout: .now() + 10)
+            let coordinatorQueueStarted = DispatchSemaphore(value: 0)
+            let releaseCoordinatorQueue = DispatchSemaphore(value: 0)
+            let coordinatorQueueGroup = DispatchGroup()
+            coordinatorQueue.async(group: coordinatorQueueGroup) {
+                coordinatorQueueStarted.signal()
+                _ = releaseCoordinatorQueue.wait(timeout: .now() + 10)
             }
-            let processQueueStartResult = processQueueStarted.wait(timeout: .now() + 5)
-            eventManager.notifyInternalEvent(.splitsUpdated)
+            let coordinatorQueueStartResult = coordinatorQueueStarted.wait(timeout: .now() + 5)
+            coordinator.notifyInternalEvent(.splitsUpdated)
 
             let readinessResult = Atomic<Bool?>(nil)
             let readinessReturned = DispatchSemaphore(value: 0)
@@ -250,19 +360,25 @@ class MySegmentsSyncWorkerTest: XCTestCase {
             }
 
             let preReleaseResult = readinessReturned.wait(timeout: .now() + 1)
-            releaseProcessQueue.signal()
+            releaseCoordinatorQueue.signal()
             let postReleaseResult = readinessGroup.wait(timeout: .now() + 5)
-            let processQueueCleanupResult = processQueueGroup.wait(timeout: .now() + 5)
+            let coordinatorDrain = drain(coordinatorQueue)
+            let finalProcessDrain = drain(processQueue)
+            let coordinatorQueueCleanupResult = coordinatorQueueGroup.wait(timeout: .now() + 5)
             coordinator.stop()
+            let stopCoordinatorDrain = drain(coordinatorQueue)
 
             XCTAssertEqual(prerequisitesDrain, .success, "\(producer.rawValue) prerequisites must drain")
-            XCTAssertEqual(processQueueStartResult, .success, "\(producer.rawValue) process queue must start")
+            XCTAssertEqual(coordinatorQueueStartResult, .success, "\(producer.rawValue) coordinator queue must start")
             XCTAssertEqual(preReleaseResult, .timedOut,
                            "\(producer.rawValue) readiness must wait for queued ready processing")
             XCTAssertEqual(postReleaseResult, .success,
                            "\(producer.rawValue) readiness must complete after release")
-            XCTAssertEqual(processQueueCleanupResult, .success,
-                           "\(producer.rawValue) process queue cleanup must complete")
+            XCTAssertEqual(coordinatorDrain, .success, "\(producer.rawValue) coordinator queue must drain")
+            XCTAssertEqual(finalProcessDrain, .success, "\(producer.rawValue) process queue must drain")
+            XCTAssertEqual(coordinatorQueueCleanupResult, .success,
+                           "\(producer.rawValue) coordinator queue cleanup must complete")
+            XCTAssertEqual(stopCoordinatorDrain, .success, "\(producer.rawValue) coordinator stop must drain")
             XCTAssertEqual(readinessResult.value, true, "\(producer.rawValue) readiness must be true after release")
         }
     }
@@ -271,8 +387,7 @@ class MySegmentsSyncWorkerTest: XCTestCase {
         return SegmentsChangeNumber(msChangeNumber: msChangeNumber, mlsChangeNumber: mlsChangeNumber)
     }
 
-    private func reflectedQueue(named name: String,
-                                from eventManager: DefaultSplitEventsManager) -> DispatchQueue? {
+    private func reflectedQueue(named name: String, from eventManager: Any) -> DispatchQueue? {
         return Mirror(reflecting: eventManager).children
             .first { $0.label == name }?.value as? DispatchQueue
     }
@@ -311,6 +426,40 @@ private final class SyncProducerEventCallbackRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return callbacks.filter { $0 == callback }.count
+    }
+}
+
+private final class GatedReadinessWorker: RetryableMySegmentsSyncWorker, @unchecked Sendable {
+    private let readinessResult: Atomic<Bool?>
+    private let readinessReturned: DispatchSemaphore
+    private let allowReadinessReturn: DispatchSemaphore
+
+    init(telemetryProducer: TelemetryRuntimeProducer?,
+         eventsManager: SplitEventsManager,
+         backoffCounter: BackoffCounter,
+         avoidCache: Bool,
+         changeNumbers: SegmentsChangeNumber,
+         syncHelper: SegmentsSyncHelper,
+         readinessResult: Atomic<Bool?>,
+         readinessReturned: DispatchSemaphore,
+         allowReadinessReturn: DispatchSemaphore) {
+        self.readinessResult = readinessResult
+        self.readinessReturned = readinessReturned
+        self.allowReadinessReturn = allowReadinessReturn
+        super.init(telemetryProducer: telemetryProducer,
+                   eventsManager: eventsManager,
+                   backoffCounter: backoffCounter,
+                   avoidCache: avoidCache,
+                   changeNumbers: changeNumbers,
+                   syncHelper: syncHelper)
+    }
+
+    override func isSdkReadyTriggered() -> Bool {
+        let result = super.isSdkReadyTriggered()
+        readinessResult.set(result)
+        readinessReturned.signal()
+        _ = allowReadinessReturn.wait(timeout: .now() + 10)
+        return result
     }
 }
 

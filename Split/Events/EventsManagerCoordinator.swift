@@ -59,7 +59,7 @@ class MainSplitEventsManager: SplitEventsManagerCoordinator, @unchecked Sendable
     }
 
     func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
-        return defaultManager?.eventAlreadyTriggeredForSync(event: event) ?? false
+        return queue.sync { defaultManager?.eventAlreadyTriggeredForSync(event: event) ?? false }
     }
 
     func add(_ manager: SplitEventsManager, forKey key: Key) {
