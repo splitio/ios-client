@@ -143,10 +143,14 @@ class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
 
             let result = pinningKeychain.copyMatching(readQuery)
             var existingJson: String?
+            var existingPins: [CredentialPin]?
             if result.status == noErr,
                let dic = result.item as? [String: Any],
                let data = dic[kSecValueData as String] as? Data {
                 existingJson = String(data: data, encoding: .utf8)
+            }
+            if let existingJson {
+                existingPins = try? Json.decodeFrom(json: existingJson, to: [CredentialPin].self)
             }
 
             guard let itemData = json.data(using: String.Encoding.utf8) else {
@@ -164,7 +168,8 @@ class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
                 kSecValueData as String: itemData
             ]
 
-            if existingJson == json { return }
+            if let existingPins,
+               existingPins.elementsEqual(pins, by: pinsEqual) { return }
 
             if existingJson != nil {
                 let resultCode = pinningKeychain.update(query, attributes: attributes)
@@ -180,6 +185,10 @@ class GlobalSecureStorage: KeyValueStorage, @unchecked Sendable {
         } catch {
             Logger.e("Error parsing item \(key.toString())")
         }
+    }
+
+    private func pinsEqual(_ existing: CredentialPin, _ new: CredentialPin) -> Bool {
+        existing.host == new.host && existing.hash == new.hash && existing.algo == new.algo
     }
 
     func set(item: String, for key: SecureItem) {

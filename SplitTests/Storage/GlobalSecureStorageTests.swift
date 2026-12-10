@@ -89,6 +89,112 @@ final class GlobalSecureStorageTests: XCTestCase, @unchecked Sendable {
         assertStoredPins(keychain.storedPins(for: key), equal: pins)
     }
 
+    func testUnchangedLegacyJsonDoesNotMutateOrRewriteKeychain() {
+        let pins = [CredentialPin(host: "legacy.example.com",
+                                  hash: Data([0x01, 0x02, 0x03]),
+                                  algo: .sha256)]
+        let legacyJson = "[{ \"algo\" : \"sha256\", \"hash\" : \"AQID\", \"host\" : \"legacy.example.com\" }]"
+        let legacyData = Data(legacyJson.utf8)
+        let (storage, keychain) = makeStorage()
+        let key = SecureItem.pinsConfig("legacy")
+        keychain.seedRawData(legacyData, for: key)
+
+        writeAndDrain(pins, for: key, storage: storage)
+
+        XCTAssertEqual(keychain.count(.copy), 1)
+        XCTAssertEqual(keychain.count(.add), 0)
+        XCTAssertEqual(keychain.count(.update), 0)
+        XCTAssertEqual(keychain.count(.delete), 0)
+        assertStoredPins(keychain.storedPins(for: key), equal: pins)
+        XCTAssertEqual(keychain.rawData(for: key), legacyData)
+    }
+
+    func testUndecodableExistingPinsUseUpdate() {
+        let pins = [CredentialPin(host: "undecodable.example.com",
+                                  hash: Data([0x50, 0x51]),
+                                  algo: .sha256)]
+        let (storage, keychain) = makeStorage()
+        let key = SecureItem.pinsConfig("undecodable")
+        keychain.seedRawData(Data("not valid pin JSON".utf8), for: key)
+        keychain.clearLog()
+
+        writeAndDrain(pins, for: key, storage: storage)
+
+        XCTAssertEqual(keychain.count(.copy), 1)
+        XCTAssertEqual(keychain.count(.add), 0)
+        XCTAssertEqual(keychain.count(.update), 1)
+        XCTAssertEqual(keychain.count(.delete), 0)
+        assertStoredPins(keychain.storedPins(for: key), equal: pins)
+    }
+
+    func testHostOnlyPinChangeUsesUpdate() {
+        let oldPins = [CredentialPin(host: "old-host.example.com",
+                                     hash: Data([0x60, 0x61]),
+                                     algo: .sha256)]
+        let newPins = [CredentialPin(host: "new-host.example.com",
+                                     hash: Data([0x60, 0x61]),
+                                     algo: .sha256)]
+        assertSingleFieldChangeUpdates(oldPins: oldPins, newPins: newPins, keyName: "host-only")
+    }
+
+    func testHashOnlyPinChangeUsesUpdate() {
+        let oldPins = [CredentialPin(host: "hash-only.example.com",
+                                     hash: Data([0x70, 0x71]),
+                                     algo: .sha256)]
+        let newPins = [CredentialPin(host: "hash-only.example.com",
+                                     hash: Data([0x70, 0x72]),
+                                     algo: .sha256)]
+        assertSingleFieldChangeUpdates(oldPins: oldPins, newPins: newPins, keyName: "hash-only")
+    }
+
+    func testAlgoOnlyPinChangeUsesUpdate() {
+        let oldPins = [CredentialPin(host: "algo-only.example.com",
+                                     hash: Data([0x80, 0x81]),
+                                     algo: .sha1)]
+        let newPins = [CredentialPin(host: "algo-only.example.com",
+                                     hash: Data([0x80, 0x81]),
+                                     algo: .sha256)]
+        assertSingleFieldChangeUpdates(oldPins: oldPins, newPins: newPins, keyName: "algo-only")
+    }
+
+    func testReorderedPinsUseUpdateAndPreserveNewOrder() {
+        let first = CredentialPin(host: "first.example.com",
+                                  hash: Data([0x90, 0x91]),
+                                  algo: .sha256)
+        let second = CredentialPin(host: "second.example.com",
+                                   hash: Data([0xA0, 0xA1]),
+                                   algo: .sha1)
+        let (storage, keychain) = makeStorage()
+        let key = SecureItem.pinsConfig("reordered")
+
+        writeAndDrain([first, second], for: key, storage: storage)
+        keychain.clearLog()
+        writeAndDrain([second, first], for: key, storage: storage)
+
+        XCTAssertEqual(keychain.count(.copy), 1)
+        XCTAssertEqual(keychain.count(.add), 0)
+        XCTAssertEqual(keychain.count(.update), 1)
+        XCTAssertEqual(keychain.count(.delete), 0)
+        assertStoredPins(keychain.storedPins(for: key), equal: [second, first])
+    }
+
+    private func assertSingleFieldChangeUpdates(oldPins: [CredentialPin], newPins: [CredentialPin],
+                                                keyName: String, file: StaticString = #filePath,
+                                                line: UInt = #line) {
+        let (storage, keychain) = makeStorage()
+        let key = SecureItem.pinsConfig(keyName)
+        writeAndDrain(oldPins, for: key, storage: storage)
+        keychain.clearLog()
+
+        writeAndDrain(newPins, for: key, storage: storage)
+
+        XCTAssertEqual(keychain.count(.copy), 1, file: file, line: line)
+        XCTAssertEqual(keychain.count(.add), 0, file: file, line: line)
+        XCTAssertEqual(keychain.count(.update), 1, file: file, line: line)
+        XCTAssertEqual(keychain.count(.delete), 0, file: file, line: line)
+        assertStoredPins(keychain.storedPins(for: key), equal: newPins, file: file, line: line)
+    }
+
     private func makeStorage() -> (GlobalSecureStorage, OperationLogKeychain) {
         let keychain = OperationLogKeychain()
         return (GlobalSecureStorage(pinningKeychain: keychain), keychain)
@@ -167,6 +273,18 @@ private final class OperationLogKeychain: CertificatePinningKeychain, @unchecked
         operationErrors.removeAll()
         maximumMutations = activeMutations
         lock.unlock()
+    }
+
+    func seedRawData(_ data: Data, for key: SecureItem) {
+        lock.lock()
+        values[key.toString()] = data
+        lock.unlock()
+    }
+
+    func rawData(for key: SecureItem) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[key.toString()]
     }
 
     func storedPins(for key: SecureItem) -> [CredentialPin]? {
