@@ -83,12 +83,16 @@ class DefaultByKeyFacade: ByKeyFacade, @unchecked Sendable {
         let groups = byKeyComponents.values(forMatchingKey: key)
         let timeChecker = self.timeChecker
         DispatchQueue.general.async { [weak self] in
+            guard self != nil else { return }
+            var didLoadAttributes = false
             for group in groups {
                 guard self?.isRegistered(group, forMatchingKey: key) == true else { continue }
+                didLoadAttributes = true
                 group.attributesStorage.loadLocal()
                 guard self?.isRegistered(group, forMatchingKey: key) == true else { continue }
                 group.eventsManager.notifyInternalEvent(.attributesLoadedFromCache)
             }
+            guard didLoadAttributes else { return }
             timeChecker.logInterval("Time until attributes loaded from cache")
         }
     }
