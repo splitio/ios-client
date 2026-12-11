@@ -291,6 +291,102 @@ class ByKeyFacadeTest: XCTestCase {
         XCTAssertTrue(attributesStorage.loadLocalCalled)
     }
 
+    func testLoadAttributesFromCacheDoesNotLogWhenFacadeReleased() {
+        withCapturedLogs { printer in
+            let key = buildKey(0)
+            let group = componentGroups[key]!
+            let gateStarted = DispatchSemaphore(value: 0)
+            let gateRelease = DispatchSemaphore(value: 0)
+            defer { gateRelease.signal() }
+            DispatchQueue.general.async(flags: .barrier) {
+                gateStarted.signal()
+                _ = gateRelease.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(gateStarted.wait(timeout: .now() + 5), .success)
+
+            weak var weakFacade: DefaultByKeyFacade?
+            autoreleasepool {
+                let facade = DefaultByKeyFacade(timeChecker: TimeChecker.forTesting())
+                weakFacade = facade
+                facade.append(group, forKey: key)
+                facade.loadAttributesFromCache(forKey: key.matchingKey)
+            }
+            gateRelease.signal()
+            drainGeneralQueue()
+
+            XCTAssertNil(weakFacade)
+            XCTAssertFalse(stub(group.attributesStorage).loadLocalCalled)
+            XCTAssertEqual(attributeLoadLogCount(in: printer), 0)
+        }
+    }
+
+    func testLoadAttributesFromCacheDoesNotLogWhenGroupsUnregistered() {
+        withCapturedLogs { printer in
+            let key = buildKey(0)
+            let group = componentGroups[key]!
+            let facade = DefaultByKeyFacade(timeChecker: TimeChecker.forTesting())
+            facade.append(group, forKey: key)
+            let gateStarted = DispatchSemaphore(value: 0)
+            let gateRelease = DispatchSemaphore(value: 0)
+            defer { gateRelease.signal() }
+            DispatchQueue.general.async(flags: .barrier) {
+                gateStarted.signal()
+                _ = gateRelease.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(gateStarted.wait(timeout: .now() + 5), .success)
+
+            facade.loadAttributesFromCache(forKey: key.matchingKey)
+            _ = facade.removeAndCount(forKey: key)
+            gateRelease.signal()
+            drainGeneralQueue()
+
+            XCTAssertFalse(stub(group.attributesStorage).loadLocalCalled)
+            XCTAssertEqual(attributeLoadLogCount(in: printer), 0)
+        }
+    }
+
+    func testLoadAttributesFromCacheLogsWhenLoadRuns() {
+        withCapturedLogs { printer in
+            let key = buildKey(0)
+            let group = componentGroups[key]!
+            let facade = DefaultByKeyFacade(timeChecker: TimeChecker.forTesting())
+            facade.append(group, forKey: key)
+
+            facade.loadAttributesFromCache(forKey: key.matchingKey)
+            drainGeneralQueue()
+
+            XCTAssertTrue(stub(group.attributesStorage).loadLocalCalled)
+            XCTAssertEqual(attributeLoadLogCount(in: printer), 1)
+        }
+    }
+
+    private func withCapturedLogs(_ test: (LogPrinterStub) -> Void) {
+        let savedPrinter = Logger.shared.printer
+        let savedLevel = Logger.shared.level
+        let printer = LogPrinterStub()
+        Logger.shared.printer = printer
+        Logger.shared.level = .verbose
+        defer {
+            Logger.shared.printer = savedPrinter
+            Logger.shared.level = savedLevel
+        }
+        test(printer)
+    }
+
+    private func drainGeneralQueue() {
+        let drained = DispatchSemaphore(value: 0)
+        DispatchQueue.general.async(flags: .barrier) {
+            drained.signal()
+        }
+        XCTAssertEqual(drained.wait(timeout: .now() + 10), .success)
+    }
+
+    private func attributeLoadLogCount(in printer: LogPrinterStub) -> Int {
+        printer.logsSnapshot().filter {
+            $0.contains("Time until attributes loaded from cache")
+        }.count
+    }
+
     private func setupTest(_ test: (Key) -> Void) {
         for i in 0..<5 {
             test(buildKey(i))
