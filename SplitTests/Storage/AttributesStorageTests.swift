@@ -456,12 +456,19 @@ class AttributesStorageTests: XCTestCase {
         ], controlledKey: userKey)
         let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
                                                timeChecker: TimeChecker.forTesting())
-        defer { store.releaseControlledRead() }
+        let destroyGroup = DispatchGroup()
+        defer {
+            store.releaseControlledRead()
+            _ = destroyGroup.wait(timeout: .now() + 15)
+        }
 
         writes(storage, userKey)
-        storage.destroy(forKey: userKey)
+        DispatchQueue.global().async(group: destroyGroup) {
+            storage.destroy(forKey: userKey)
+        }
 
         XCTAssertEqual(store.readStarted.wait(timeout: .now() + 10), .success, file: file, line: line)
+        XCTAssertEqual(destroyGroup.wait(timeout: .now() + 0.5), .success, file: file, line: line)
         XCTAssertEqual(storage.getAll(forKey: userKey).count, 0, file: file, line: line)
         store.releaseControlledRead()
 
