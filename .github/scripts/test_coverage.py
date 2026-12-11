@@ -72,6 +72,8 @@ class TestCoverageScript(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         temp_path = Path(self.temp_dir.name)
         self.log = temp_path / "hcli.log"
+        self.empty_path = temp_path / "empty-path"
+        self.empty_path.mkdir()
         self.lcov = temp_path / "lcov.info"
         self.lcov.write_text("SF:Split/Events/SplitEventsManager.swift\n")
         hcli = temp_path / "hcli"
@@ -90,7 +92,10 @@ if args[:2] == ["cov", "upload"]:
     print("Cell coverage: " + os.environ.get("FAKE_CELL_PERCENTAGE", ""))
     sys.exit(int(os.environ.get("FAKE_UPLOAD_STATUS", "0")))
 if args[:2] == ["cov", "wait-until"]:
-    print("Aggregate coverage: " + os.environ.get("FAKE_AGGREGATE_PERCENTAGE", ""))
+    print(os.environ.get(
+        "FAKE_GATE_OUTPUT",
+        "Aggregate coverage: " + os.environ.get("FAKE_AGGREGATE_PERCENTAGE", ""),
+    ))
     sys.exit(int(os.environ.get("FAKE_GATE_STATUS", "0")))
 sys.exit(92)
 """
@@ -105,7 +110,7 @@ sys.exit(92)
 
     def run_coverage(self, *args):
         return subprocess.run(
-            ["bash", str(COVERAGE_SCRIPT), *args],
+            ["/bin/bash", str(COVERAGE_SCRIPT), *args],
             cwd=ROOT,
             env=self.env,
             text=True,
@@ -173,6 +178,43 @@ sys.exit(92)
             [["cov", "wait-until", "--patch-gt=80", "--timeout=1m"]],
         )
 
+    def test_gate_skips_when_there_are_no_coverable_lines(self):
+        self.env["FAKE_GATE_OUTPUT"] = "Patch Lines: 0/0 covered"
+        self.env["FAKE_GATE_STATUS"] = "1"
+
+        result = self.run_coverage("gate")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no coverable lines", result.stdout.lower())
+        self.assertEqual(
+            self.calls(),
+            [["cov", "wait-until", "--patch-gt=80", "--timeout=1m"]],
+        )
+
+    def test_gate_propagates_unrelated_timeout(self):
+        self.env["FAKE_GATE_OUTPUT"] = "timeout waiting for coverage"
+        self.env["FAKE_GATE_STATUS"] = "1"
+
+        result = self.run_coverage("gate")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("timeout waiting for coverage", result.stdout)
+        self.assertEqual(
+            self.calls(),
+            [["cov", "wait-until", "--patch-gt=80", "--timeout=1m"]],
+        )
+
+    def test_upload_and_gate_require_hcli(self):
+        self.env["PATH"] = str(self.empty_path)
+
+        for args in [("upload", str(self.lcov)), ("gate",)]:
+            with self.subTest(args=args):
+                result = self.run_coverage(*args)
+                self.assertEqual(result.returncode, 127)
+                self.assertIn("Harness CI", result.stderr)
+                self.assertIn("hcli", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_invalid_usage_is_rejected_without_calling_hcli(self):
         for args in [(), ("unknown",), ("upload",), ("gate", "extra")]:
             with self.subTest(args=args):
@@ -180,6 +222,12 @@ sys.exit(92)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Usage:", result.stderr)
         self.assertEqual(self.calls(), [])
+
+        self.env["PATH"] = str(self.empty_path)
+        result = self.run_coverage("gate", "extra")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage:", result.stderr)
+        self.assertNotIn("Harness CI", result.stderr)
 
 
 if __name__ == "__main__":
