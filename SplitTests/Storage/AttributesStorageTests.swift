@@ -151,6 +151,53 @@ class AttributesStorageTests: XCTestCase {
         XCTAssertNil(persistedAttributes)
     }
 
+    func testLoadLocalLogsTimingOnlyForActualPersistentRead() {
+        let savedPrinter = Logger.shared.printer
+        let savedLevel = Logger.shared.level
+        let printer = LogPrinterStub()
+        Logger.shared.printer = printer
+        Logger.shared.level = .verbose
+        defer {
+            Logger.shared.printer = savedPrinter
+            Logger.shared.level = savedLevel
+        }
+        let persistentStorage = ControlledPersistentAttributesStorage(storedAttributes: [userKey: ["a": "b"]])
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: persistentStorage,
+                                               timeChecker: TimeChecker.forTesting())
+
+        storage.loadLocal(forKey: userKey)
+        XCTAssertEqual(persistentStorage.readCount(forKey: userKey), 1)
+        XCTAssertEqual(loadTimingLogCount(in: printer), 1)
+
+        storage.loadLocal(forKey: userKey)
+        XCTAssertEqual(persistentStorage.readCount(forKey: userKey), 1)
+        XCTAssertEqual(loadTimingLogCount(in: printer), 1)
+    }
+
+    func testLoadLocalWithoutPersistentStorageDoesNotLogLoadTiming() {
+        let savedPrinter = Logger.shared.printer
+        let savedLevel = Logger.shared.level
+        let printer = LogPrinterStub()
+        Logger.shared.printer = printer
+        Logger.shared.level = .verbose
+        defer {
+            Logger.shared.printer = savedPrinter
+            Logger.shared.level = savedLevel
+        }
+        let probe = ControlledPersistentAttributesStorage(storedAttributes: [userKey: ["a": "b"]])
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: nil,
+                                               timeChecker: TimeChecker.forTesting())
+
+        storage.loadLocal(forKey: userKey)
+
+        XCTAssertEqual(probe.readCount(forKey: userKey), 0)
+        XCTAssertEqual(loadTimingLogCount(in: printer), 0)
+    }
+
+    private func loadTimingLogCount(in printer: LogPrinterStub) -> Int {
+        printer.logsSnapshot().filter { $0.contains("Time to load attributes from cache") }.count
+    }
+
     func testLoadLocalMergesUpdatesMadeWhilePersistentReadIsPending() {
         let userKey = self.userKey
         let persistentStorage = ControlledPersistentAttributesStorage(
