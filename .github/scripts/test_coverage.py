@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -64,6 +65,60 @@ C:\\tmp\\harness\\SplitTests\\Helpers\\WindowsHelper.swift:
         )
         for path in test_paths:
             self.assertNotIn(path, output)
+
+
+class TestConverterCommandLine(unittest.TestCase):
+    def run_converter(self, text):
+        return subprocess.run(
+            [sys.executable, str(CONVERTER)],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_cli_excludes_test_records_and_preserves_production_output(self):
+        result = self.run_converter(
+            "/tmp/harness/Split/Events/SplitEventsManager.swift:\n"
+            "  10: 1\n"
+            "  11: 0\n"
+            "/tmp/harness/SplitTests/Events/SplitEventsManagerTests.swift:\n"
+            "  20: 1\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "SF:/tmp/harness/Split/Events/SplitEventsManager.swift\n"
+            "DA:10,1\n"
+            "DA:11,0\n"
+            "end_of_record\n",
+        )
+
+    def test_cli_accepts_empty_input(self):
+        result = self.run_converter("")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_cli_ignores_malformed_lines_and_preserves_valid_output(self):
+        result = self.run_converter(
+            "malformed line before a record\n"
+            "/tmp/harness/Split/Events/SplitEventsManager.swift:\n"
+            "not a coverage line\n"
+            "  ten: 1\n"
+            "  11: not-a-count\n"
+            "  10: 1\n"
+            "* ignored summary line\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "SF:/tmp/harness/Split/Events/SplitEventsManager.swift\n"
+            "DA:10,1\n"
+            "end_of_record\n",
+        )
 
 
 class TestCoverageScript(unittest.TestCase):
