@@ -49,8 +49,6 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
     }
 
     func loadLocal(forKey key: String) {
-        let start = Date.nowMillis()
-        defer { timeChecker.logInterval("Time to load attributes from cache", since: start) }
         guard let persistentStorage = persistentStorage else { return }
 
         let loadJournal: LoadJournal? = inMemoryUpdateQueue.sync {
@@ -61,7 +59,9 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
         }
         guard let journal = loadJournal else { return }
 
+        let start = Date.nowMillis()
         let storedAttributes = persistentStorage.getAll(forKey: key) ?? [:]
+        timeChecker.logInterval("Time to load attributes from cache", since: start)
         completeLoad(journal, storedAttributes: storedAttributes, forKey: key)
     }
 
