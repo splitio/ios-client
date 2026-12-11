@@ -139,6 +139,14 @@ pipeline:
                             exit 1
                           fi
                           test ! -d split_build
+              - step:
+                  type: Run
+                  name: Test coverage scripts
+                  identifier: test_coverage_scripts
+                  spec:
+                    shell: Bash
+                    command: |
+                      PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/test_coverage.py -v
         timeout: 30m
     - stage:
         name: Test
