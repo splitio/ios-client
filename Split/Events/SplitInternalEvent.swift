@@ -10,6 +10,7 @@ import Foundation
 enum SplitInternalEvent {
     case mySegmentsUpdated
     case myLargeSegmentsUpdated
+    case mySegmentsSyncCompleted
     case splitsUpdated
     case mySegmentsLoadedFromCache
     case myLargeSegmentsLoadedFromCache

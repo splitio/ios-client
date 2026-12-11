@@ -144,6 +144,22 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
                 }
                 triggerSdkReadyIfNeeded(SdkReadyMetadata(lastUpdateTimestamp: lastUpdateTimestamp, isInitialCacheLoad: lastUpdateTimestamp == nil))
 
+            case .mySegmentsSyncCompleted:
+
+                // MARK: MEMBERSHIP SYNC COMPLETED
+                let isReady = isTriggered(external: .sdkReady)
+                let membershipChanged = (event.extra as? Bool) == true
+                if isReady {
+                    if membershipChanged {
+                        triggered.append(SplitInternalEventWithMetadata(.mySegmentsUpdated, metadata: event.metadata))
+                        trigger(event: SplitEventWithMetadata(type: .sdkUpdated, metadata: event.metadata))
+                    }
+                    return
+                }
+                triggered.append(SplitInternalEventWithMetadata(.mySegmentsUpdated, metadata: event.metadata))
+                triggered.append(SplitInternalEventWithMetadata(.myLargeSegmentsUpdated, metadata: event.metadata))
+                triggerSdkReadyIfNeeded(SdkReadyMetadata(lastUpdateTimestamp: nil, isInitialCacheLoad: true))
+
             case .mySegmentsLoadedFromCache, .myLargeSegmentsLoadedFromCache, .splitsLoadedFromCache, .attributesLoadedFromCache:
             
                 Logger.v("Event \(event) triggered")

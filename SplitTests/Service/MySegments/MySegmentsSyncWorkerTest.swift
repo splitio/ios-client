@@ -127,191 +127,33 @@ class MySegmentsSyncWorkerTest: XCTestCase {
         XCTAssertEqual(ServiceConstants.cacheControlNoCache, syncHelper.lastHeadersParam?[ServiceConstants.cacheControlHeader])
     }
 
-    func testNoChangeSyncDuringQueuedCoordinatorReadinessDoesNotEmitSdkUpdate() {
-        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
-                                                      timeChecker: TimeChecker.forTesting())
-        let coordinator: MainSplitEventsManager? = MainSplitEventsManager()
-        XCTAssertNotNil(coordinator, "The real coordinator must be used")
-        guard let coordinator = coordinator else { return }
-        coordinator.add(eventManager, forKey: Key(matchingKey: "coordinator-fanout"))
-
-        let coordinatorQueue = reflectedQueue(named: "queue", from: coordinator)
-        let processQueue = reflectedQueue(named: "processQueue", from: eventManager)
-        let dataAccessQueue = reflectedQueue(named: "dataAccessQueue", from: eventManager)
-        XCTAssertNotNil(coordinatorQueue, "The coordinator queue must exist")
-        XCTAssertNotNil(processQueue, "The events manager process queue must exist")
-        XCTAssertNotNil(dataAccessQueue, "The events manager data-access queue must exist")
-        guard let coordinatorQueue = coordinatorQueue,
-              let processQueue = processQueue,
-              let dataAccessQueue = dataAccessQueue else {
-            coordinator.stop()
-            return
-        }
-
-        let callbacks = SyncProducerEventCallbackRecorder()
-        let callbackQueue = DispatchQueue(label: "test-coordinator-no-change-callbacks")
-        eventManager.register(event: .sdkUpdated,
-                              task: SplitEventActionTask(action: {
-                                  callbacks.record("update")
-                              }, event: .sdkUpdated, runInBackground: true, queue: callbackQueue))
-        let registrationProcessDrain = drain(processQueue)
-        let registrationDataDrain = drain(dataAccessQueue)
-        let registrationCallbackDrain = drain(callbackQueue)
-
-        eventManager.notifyInternalEvent(.mySegmentsUpdated)
-        eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
-        let prerequisitesDrain = drain(processQueue)
-
-        let coordinatorQueueStarted = DispatchSemaphore(value: 0)
-        let releaseCoordinatorQueue = DispatchSemaphore(value: 0)
-        let coordinatorQueueGroup = DispatchGroup()
-        coordinatorQueue.async(group: coordinatorQueueGroup) {
-            coordinatorQueueStarted.signal()
-            _ = releaseCoordinatorQueue.wait(timeout: .now() + 10)
-        }
-        let coordinatorQueueStartResult = coordinatorQueueStarted.wait(timeout: .now() + 5)
-
-        let syncHelper = SegmentsSyncHelperMock()
-        syncHelper.results = [TestingHelper.segmentsSyncResult(msUpd: false, mlsUpd: false)]
-        let readinessReturned = DispatchSemaphore(value: 0)
-        let allowReadinessReturn = DispatchSemaphore(value: 0)
-        let readinessResult = Atomic<Bool?>(nil)
-        let worker: RetryableMySegmentsSyncWorker? = GatedReadinessWorker(
-            telemetryProducer: nil,
-            eventsManager: eventManager,
-            backoffCounter: BackoffCounterStub(),
-            avoidCache: false,
-            changeNumbers: changeNumbers,
-            syncHelper: syncHelper,
-            readinessResult: readinessResult,
-            readinessReturned: readinessReturned,
-            allowReadinessReturn: allowReadinessReturn)
-        XCTAssertNotNil(worker, "The real retryable membership worker must be used")
-        guard let worker = worker else {
-            releaseCoordinatorQueue.signal()
-            coordinator.stop()
-            return
-        }
-        let workerResult = Atomic<Bool?>(nil)
-        let workerCompleted = DispatchSemaphore(value: 0)
-        worker.completion = { success in
-            workerResult.set(success)
-            workerCompleted.signal()
-        }
-        let producerQueue = DispatchQueue(label: "test-coordinator-no-change-producer")
-        producerQueue.async {
-            coordinator.notifyInternalEvent(.splitsUpdated)
-            worker.start()
-        }
-
-        _ = readinessReturned.wait(timeout: .now() + 1)
-        releaseCoordinatorQueue.signal()
-
-        let coordinatorDrain = drain(coordinatorQueue)
-        let readinessProcessDrain = drain(processQueue)
-        allowReadinessReturn.signal()
-        let workerCompletionResult = workerCompleted.wait(timeout: .now() + 5)
-        let finalProcessDrain = drain(processQueue)
-        let callbackDrain = drain(callbackQueue)
-        let coordinatorQueueCleanupResult = coordinatorQueueGroup.wait(timeout: .now() + 5)
-        coordinator.stop()
-        let stopCoordinatorDrain = drain(coordinatorQueue)
-        let stopDataDrain = drain(dataAccessQueue)
-
-        XCTAssertEqual(registrationProcessDrain, .success)
-        XCTAssertEqual(registrationDataDrain, .success)
-        XCTAssertEqual(registrationCallbackDrain, .success)
-        XCTAssertEqual(prerequisitesDrain, .success)
-        XCTAssertEqual(coordinatorQueueStartResult, .success)
-        XCTAssertEqual(workerCompletionResult, .success)
-        XCTAssertEqual(workerResult.value, true)
-        XCTAssertEqual(coordinatorDrain, .success)
-        XCTAssertEqual(readinessProcessDrain, .success)
-        XCTAssertEqual(finalProcessDrain, .success)
-        XCTAssertEqual(callbackDrain, .success)
-        XCTAssertEqual(coordinatorQueueCleanupResult, .success)
-        XCTAssertEqual(stopCoordinatorDrain, .success)
-        XCTAssertEqual(stopDataDrain, .success)
-        XCTAssertEqual(callbacks.values(), [])
-        XCTAssertEqual(callbacks.count("update"), 0)
+    func testNoChangeReadinessFalseBeforeCoordinatorFanOutDoesNotEmitSdkUpdate() {
+        assertNoChangePublicationAfterReadinessEmitsNoUpdate(splitsRoute: .coordinator)
     }
 
-    func testNoChangeSyncDuringQueuedReadinessDoesNotEmitSdkUpdate() {
-        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
-                                                      timeChecker: TimeChecker.forTesting())
-        eventManager.start()
+    func testNoChangeReadinessFalseBeforeDirectReadinessDoesNotEmitSdkUpdate() {
+        assertNoChangePublicationAfterReadinessEmitsNoUpdate(splitsRoute: .direct)
+    }
 
-        let processQueue = reflectedQueue(named: "processQueue", from: eventManager)
-        let dataAccessQueue = reflectedQueue(named: "dataAccessQueue", from: eventManager)
-        XCTAssertNotNil(processQueue, "The events manager process queue must exist")
-        XCTAssertNotNil(dataAccessQueue, "The events manager data-access queue must exist")
-        guard let processQueue = processQueue, let dataAccessQueue = dataAccessQueue else {
-            eventManager.stop()
-            return
-        }
+    func testChangedSyncPublishesSingleCompletionFlaggedAsChanged() {
+        var executedCases = 0
 
-        let callbacks = SyncProducerEventCallbackRecorder()
-        let callbackQueue = DispatchQueue(label: "test-no-change-membership-callbacks")
-        eventManager.register(event: .sdkUpdated,
-                              task: SplitEventActionTask(action: {
-                                  callbacks.record("update")
-                              }, event: .sdkUpdated, runInBackground: true, queue: callbackQueue))
-        let registrationProcessDrain = drain(processQueue)
-        let registrationDataDrain = drain(dataAccessQueue)
+        let membershipOnly = runMembershipSync(msUpdated: true, mlsUpdated: false, executedCases: &executedCases)
+        XCTAssertEqual(membershipOnly.publicationCount, 1, "ms-only change must publish one completion")
+        XCTAssertEqual(membershipOnly.publishedTypes, [.mySegmentsSyncCompleted], "ms-only change publication type")
+        XCTAssertEqual(membershipOnly.publishedChangeFlags, [true], "ms-only change must be flagged as changed")
 
-        eventManager.notifyInternalEvent(.mySegmentsUpdated)
-        eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
-        let prerequisitesDrain = drain(processQueue)
+        let largeMembershipOnly = runMembershipSync(msUpdated: false, mlsUpdated: true, executedCases: &executedCases)
+        XCTAssertEqual(largeMembershipOnly.publicationCount, 1, "mls-only change must publish one completion")
+        XCTAssertEqual(largeMembershipOnly.publishedTypes, [.mySegmentsSyncCompleted], "mls-only change publication type")
+        XCTAssertEqual(largeMembershipOnly.publishedChangeFlags, [true], "mls-only change must be flagged as changed")
 
-        let processQueueStarted = DispatchSemaphore(value: 0)
-        let releaseProcessQueue = DispatchSemaphore(value: 0)
-        let processQueueGroup = DispatchGroup()
-        processQueue.async(group: processQueueGroup) {
-            processQueueStarted.signal()
-            _ = releaseProcessQueue.wait(timeout: .now() + 10)
-        }
-        let processQueueStartResult = processQueueStarted.wait(timeout: .now() + 5)
-        eventManager.notifyInternalEvent(.splitsUpdated)
+        let bothMemberships = runMembershipSync(msUpdated: true, mlsUpdated: true, executedCases: &executedCases)
+        XCTAssertEqual(bothMemberships.publicationCount, 1, "ms and mls change must publish one completion")
+        XCTAssertEqual(bothMemberships.publishedTypes, [.mySegmentsSyncCompleted], "ms and mls change publication type")
+        XCTAssertEqual(bothMemberships.publishedChangeFlags, [true], "ms and mls change must be flagged as changed")
 
-        let syncHelper = SegmentsSyncHelperMock()
-        syncHelper.results = [TestingHelper.segmentsSyncResult(msUpd: false, mlsUpd: false)]
-        let secondNotification = DispatchSemaphore(value: 0)
-        let worker = SecondMembershipNotificationWorker(
-            telemetryProducer: nil,
-            eventsManager: eventManager,
-            backoffCounter: BackoffCounterStub(),
-            avoidCache: false,
-            changeNumbers: changeNumbers,
-            syncHelper: syncHelper,
-            secondNotification: secondNotification)
-        let workerResult = Atomic<Bool?>(nil)
-        let workerCompleted = DispatchSemaphore(value: 0)
-        worker.completion = { success in
-            workerResult.set(success)
-            workerCompleted.signal()
-        }
-        worker.start()
-
-        _ = secondNotification.wait(timeout: .now() + 1)
-        releaseProcessQueue.signal()
-
-        let workerCompletionResult = workerCompleted.wait(timeout: .now() + 5)
-        let finalProcessDrain = drain(processQueue)
-        let callbackDrain = drain(callbackQueue)
-        let processQueueCleanupResult = processQueueGroup.wait(timeout: .now() + 5)
-        eventManager.stop()
-
-        XCTAssertEqual(registrationProcessDrain, .success)
-        XCTAssertEqual(registrationDataDrain, .success)
-        XCTAssertEqual(prerequisitesDrain, .success)
-        XCTAssertEqual(processQueueStartResult, .success)
-        XCTAssertEqual(workerCompletionResult, .success)
-        XCTAssertEqual(workerResult.value, true)
-        XCTAssertEqual(finalProcessDrain, .success)
-        XCTAssertEqual(callbackDrain, .success)
-        XCTAssertEqual(processQueueCleanupResult, .success)
-        XCTAssertEqual(callbacks.values(), [])
-        XCTAssertEqual(callbacks.count("update"), 0)
+        XCTAssertEqual(executedCases, 3, "All three changed-membership cases must run to completion")
     }
 
     func testSyncProducerReadinessThroughCoordinatorWaitsForQueuedReady() {
@@ -386,6 +228,157 @@ class MySegmentsSyncWorkerTest: XCTestCase {
         }
     }
 
+    private func assertNoChangePublicationAfterReadinessEmitsNoUpdate(splitsRoute: SplitsRoute,
+                                                                       file: StaticString = #filePath,
+                                                                       line: UInt = #line) {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        let coordinator = MainSplitEventsManager()
+        switch splitsRoute {
+        case .coordinator:
+            coordinator.add(eventManager, forKey: Key(matchingKey: "membership-publication-coordinator"))
+        case .direct:
+            eventManager.start()
+        }
+
+        let coordinatorQueue = reflectedQueue(named: "queue", from: coordinator)
+        let processQueue = reflectedQueue(named: "processQueue", from: eventManager)
+        let dataAccessQueue = reflectedQueue(named: "dataAccessQueue", from: eventManager)
+        XCTAssertNotNil(coordinatorQueue, "The coordinator queue must exist", file: file, line: line)
+        XCTAssertNotNil(processQueue, "The events manager process queue must exist", file: file, line: line)
+        XCTAssertNotNil(dataAccessQueue, "The events manager data-access queue must exist", file: file, line: line)
+        guard let coordinatorQueue = coordinatorQueue,
+              let processQueue = processQueue,
+              let dataAccessQueue = dataAccessQueue else {
+            coordinator.stop()
+            eventManager.stop()
+            return
+        }
+
+        let callbacks = SyncProducerEventCallbackRecorder()
+        let callbackQueue = DispatchQueue(label: "test-membership-publication-callbacks-\(splitsRoute.rawValue)")
+        eventManager.register(event: .sdkUpdated,
+                              task: SplitEventActionTask(action: {
+                                  callbacks.record("update")
+                              }, event: .sdkUpdated, runInBackground: true, queue: callbackQueue))
+        let registrationProcessDrain = drain(processQueue)
+        let registrationDataDrain = drain(dataAccessQueue)
+        let registrationCallbackDrain = drain(callbackQueue)
+
+        eventManager.notifyInternalEvent(.mySegmentsUpdated)
+        eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
+        let prerequisitesDrain = drain(processQueue)
+
+        let syncHelper = SegmentsSyncHelperMock()
+        syncHelper.results = [TestingHelper.segmentsSyncResult(msUpd: false, mlsUpd: false)]
+        let publicationEntered = DispatchSemaphore(value: 0)
+        let releasePublication = DispatchSemaphore(value: 0)
+        defer { releasePublication.signal() }
+        let worker = PublicationGatedMembershipWorker(
+            telemetryProducer: nil,
+            eventsManager: eventManager,
+            backoffCounter: BackoffCounterStub(),
+            avoidCache: false,
+            changeNumbers: changeNumbers,
+            syncHelper: syncHelper,
+            publicationEntered: publicationEntered,
+            releasePublication: releasePublication)
+        let workerResult = Atomic<Bool?>(nil)
+        let workerCompleted = DispatchSemaphore(value: 0)
+        worker.completion = { success in
+            workerResult.set(success)
+            workerCompleted.signal()
+        }
+        worker.start()
+
+        let publicationEntryResult = publicationEntered.wait(timeout: .now() + 5)
+        let readinessAtPublicationEntry = eventManager.eventAlreadyTriggeredForSync(event: .sdkReady)
+
+        switch splitsRoute {
+        case .coordinator:
+            coordinator.notifyInternalEvent(.splitsUpdated)
+        case .direct:
+            eventManager.notifyInternalEvent(.splitsUpdated)
+        }
+        let readinessProcessDrain = drain(processQueue)
+        let readinessBeforeRelease = eventManager.eventAlreadyTriggeredForSync(event: .sdkReady)
+
+        releasePublication.signal()
+        let workerCompletionResult = workerCompleted.wait(timeout: .now() + 5)
+        let finalProcessDrain = drain(processQueue)
+        let callbackDrain = drain(callbackQueue)
+        coordinator.stop()
+        eventManager.stop()
+        let stopCoordinatorDrain = drain(coordinatorQueue)
+        let stopDataDrain = drain(dataAccessQueue)
+
+        XCTAssertEqual(registrationProcessDrain, .success, file: file, line: line)
+        XCTAssertEqual(registrationDataDrain, .success, file: file, line: line)
+        XCTAssertEqual(registrationCallbackDrain, .success, file: file, line: line)
+        XCTAssertEqual(prerequisitesDrain, .success, file: file, line: line)
+        XCTAssertEqual(publicationEntryResult, .success, "Publication must start before readiness", file: file, line: line)
+        XCTAssertFalse(readinessAtPublicationEntry, "SDK must not be ready when publication starts", file: file, line: line)
+        XCTAssertEqual(readinessProcessDrain, .success, file: file, line: line)
+        XCTAssertTrue(readinessBeforeRelease, "SDK must become ready before publication is released", file: file, line: line)
+        XCTAssertEqual(workerCompletionResult, .success, file: file, line: line)
+        XCTAssertEqual(workerResult.value, true, file: file, line: line)
+        XCTAssertEqual(finalProcessDrain, .success, file: file, line: line)
+        XCTAssertEqual(callbackDrain, .success, file: file, line: line)
+        XCTAssertEqual(stopCoordinatorDrain, .success, file: file, line: line)
+        XCTAssertEqual(stopDataDrain, .success, file: file, line: line)
+        XCTAssertEqual(callbacks.values(), [], file: file, line: line)
+        XCTAssertEqual(callbacks.count("update"), 0, file: file, line: line)
+        XCTAssertEqual(worker.publicationCount, 1, "Membership sync must publish one completion", file: file, line: line)
+        XCTAssertEqual(worker.publicationGateResult, .success,
+                       "The publication gate must be released within its bound", file: file, line: line)
+        XCTAssertEqual(worker.publishedTypes, [.mySegmentsSyncCompleted], file: file, line: line)
+        XCTAssertEqual(worker.publishedChangeFlags, [false], file: file, line: line)
+    }
+
+    private func runMembershipSync(msUpdated: Bool,
+                                   mlsUpdated: Bool,
+                                   executedCases: inout Int,
+                                   file: StaticString = #filePath,
+                                   line: UInt = #line) -> PublicationGatedMembershipWorker {
+        let caseName = "ms: \(msUpdated), mls: \(mlsUpdated)"
+        let eventsManager = SplitEventsManagerMock()
+        let syncHelper = SegmentsSyncHelperMock()
+        syncHelper.results = [TestingHelper.segmentsSyncResult(msUpd: msUpdated, mlsUpd: mlsUpdated)]
+        let publicationEntered = DispatchSemaphore(value: 0)
+        let releasePublication = DispatchSemaphore(value: 0)
+        releasePublication.signal()
+        let worker = PublicationGatedMembershipWorker(
+            telemetryProducer: nil,
+            eventsManager: eventsManager,
+            backoffCounter: BackoffCounterStub(),
+            avoidCache: false,
+            changeNumbers: changeNumbers,
+            syncHelper: syncHelper,
+            publicationEntered: publicationEntered,
+            releasePublication: releasePublication)
+        let workerResult = Atomic<Bool?>(nil)
+        let workerCompleted = DispatchSemaphore(value: 0)
+        worker.completion = { success in
+            workerResult.set(success)
+            workerCompleted.signal()
+        }
+        worker.start()
+
+        let publicationEntryResult = publicationEntered.wait(timeout: .now() + 5)
+        let workerCompletionResult = workerCompleted.wait(timeout: .now() + 5)
+
+        XCTAssertEqual(publicationEntryResult, .success, "\(caseName) publication must start", file: file, line: line)
+        XCTAssertEqual(workerCompletionResult, .success, "\(caseName) worker must complete", file: file, line: line)
+        XCTAssertEqual(workerResult.value, true, "\(caseName) worker must succeed", file: file, line: line)
+        XCTAssertEqual(worker.publicationGateResult, .success,
+                       "\(caseName) publication gate must pass within its bound", file: file, line: line)
+        XCTAssertEqual(syncHelper.syncCallCount, 1, "\(caseName) must sync exactly once", file: file, line: line)
+        XCTAssertTrue(eventsManager.isSegmentsReadyFired,
+                      "\(caseName) completion must reach the events manager", file: file, line: line)
+        executedCases += 1
+        return worker
+    }
+
     func changeNumbers(_ msChangeNumber: Int64 = -1, mlsChangeNumber: Int64) -> SegmentsChangeNumber {
         return SegmentsChangeNumber(msChangeNumber: msChangeNumber, mlsChangeNumber: mlsChangeNumber)
     }
@@ -432,42 +425,33 @@ private final class SyncProducerEventCallbackRecorder: @unchecked Sendable {
     }
 }
 
-private final class GatedReadinessWorker: RetryableMySegmentsSyncWorker, @unchecked Sendable {
-    private let readinessResult: Atomic<Bool?>
-    private let readinessReturned: DispatchSemaphore
-    private let allowReadinessReturn: DispatchSemaphore
-
-    init(telemetryProducer: TelemetryRuntimeProducer?,
-         eventsManager: SplitEventsManager,
-         backoffCounter: BackoffCounter,
-         avoidCache: Bool,
-         changeNumbers: SegmentsChangeNumber,
-         syncHelper: SegmentsSyncHelper,
-         readinessResult: Atomic<Bool?>,
-         readinessReturned: DispatchSemaphore,
-         allowReadinessReturn: DispatchSemaphore) {
-        self.readinessResult = readinessResult
-        self.readinessReturned = readinessReturned
-        self.allowReadinessReturn = allowReadinessReturn
-        super.init(telemetryProducer: telemetryProducer,
-                   eventsManager: eventsManager,
-                   backoffCounter: backoffCounter,
-                   avoidCache: avoidCache,
-                   changeNumbers: changeNumbers,
-                   syncHelper: syncHelper)
-    }
-
-    override func isSdkReadyTriggered() -> Bool {
-        let result = super.isSdkReadyTriggered()
-        readinessResult.set(result)
-        readinessReturned.signal()
-        _ = allowReadinessReturn.wait(timeout: .now() + 10)
-        return result
-    }
+private enum SplitsRoute: String {
+    case coordinator
+    case direct
 }
 
-private final class SecondMembershipNotificationWorker: RetryableMySegmentsSyncWorker, @unchecked Sendable {
-    private let secondNotification: DispatchSemaphore
+private final class PublicationGatedMembershipWorker: RetryableMySegmentsSyncWorker, @unchecked Sendable {
+    private let publicationEntered: DispatchSemaphore
+    private let releasePublication: DispatchSemaphore
+    private let publications = AtomicInt(0)
+    private let gateResult = Atomic<DispatchTimeoutResult?>(nil)
+    private let published = Atomic<[SplitInternalEventWithMetadata]>([])
+
+    var publicationCount: Int {
+        return publications.value
+    }
+
+    var publicationGateResult: DispatchTimeoutResult? {
+        return gateResult.value
+    }
+
+    var publishedTypes: [SplitInternalEvent] {
+        return published.value.map { $0.type }
+    }
+
+    var publishedChangeFlags: [Bool?] {
+        return published.value.map { $0.extra as? Bool }
+    }
 
     init(telemetryProducer: TelemetryRuntimeProducer?,
          eventsManager: SplitEventsManager,
@@ -475,8 +459,10 @@ private final class SecondMembershipNotificationWorker: RetryableMySegmentsSyncW
          avoidCache: Bool,
          changeNumbers: SegmentsChangeNumber,
          syncHelper: SegmentsSyncHelper,
-         secondNotification: DispatchSemaphore) {
-        self.secondNotification = secondNotification
+         publicationEntered: DispatchSemaphore,
+         releasePublication: DispatchSemaphore) {
+        self.publicationEntered = publicationEntered
+        self.releasePublication = releasePublication
         super.init(telemetryProducer: telemetryProducer,
                    eventsManager: eventsManager,
                    backoffCounter: backoffCounter,
@@ -486,9 +472,11 @@ private final class SecondMembershipNotificationWorker: RetryableMySegmentsSyncW
     }
 
     override func notifyUpdate(_ event: SplitInternalEventWithMetadata) {
-        super.notifyUpdate(event)
-        if event.type == .myLargeSegmentsUpdated {
-            secondNotification.signal()
+        published.mutate { $0.append(event) }
+        if publications.addAndGet(1) == 1 {
+            publicationEntered.signal()
+            gateResult.set(releasePublication.wait(timeout: .now() + 10))
         }
+        super.notifyUpdate(event)
     }
 }

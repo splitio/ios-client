@@ -38,7 +38,7 @@ class SplitEventsManagerMock: SplitEventsManager, @unchecked Sendable {
         
     func notifyInternalEvent(_ event: SplitInternalEventWithMetadata) {
         switch event.type {
-            case .mySegmentsUpdated:
+            case .mySegmentsUpdated, .mySegmentsSyncCompleted:
                 isSegmentsReadyFired = true
             case .splitsUpdated:
                 isSplitsReadyFired = true

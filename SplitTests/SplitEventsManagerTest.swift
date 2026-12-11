@@ -568,7 +568,137 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(callerResult.value, false)
     }
 
+    func testMembershipSyncCompletionUsesSingleReadinessSnapshot() throws {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        eventManager.start()
+        let callbacks = EventCallbackRecorder()
+        let callbackQueue = DispatchQueue(label: "test-membership-sync-snapshot-callbacks")
+        registerPinnedCallbacks(on: eventManager, callbacks: callbacks, queue: callbackQueue)
+        let registrationProcessDrain = drainQueue(named: "processQueue", from: eventManager)
+        let registrationDataDrain = drainQueue(named: "dataAccessQueue", from: eventManager)
+
+        eventManager.notifyInternalEvent(.myLargeSegmentsUpdated)
+        eventManager.notifyInternalEvent(.splitsUpdated)
+        let prerequisitesDrain = drainQueue(named: "processQueue", from: eventManager)
+        let readyBeforeCompletion = eventManager.eventAlreadyTriggered(event: .sdkReady)
+
+        eventManager.notifyInternalEvent(membershipSyncCompleted(changed: false))
+        let completionDrain = drainQueue(named: "processQueue", from: eventManager)
+        let callbackDrain = drain(callbackQueue)
+        let triggeredTypes = triggeredInternalTypes(of: eventManager)
+        eventManager.stop()
+
+        XCTAssertEqual(registrationProcessDrain, .success)
+        XCTAssertEqual(registrationDataDrain, .success)
+        XCTAssertEqual(prerequisitesDrain, .success)
+        XCTAssertFalse(readyBeforeCompletion, "SDK must not be ready before membership completion")
+        XCTAssertEqual(completionDrain, .success)
+        XCTAssertEqual(callbackDrain, .success)
+        XCTAssertTrue(eventManager.eventAlreadyTriggered(event: .sdkReady))
+        XCTAssertEqual(triggeredTypes, [.myLargeSegmentsUpdated, .splitsUpdated, .mySegmentsSyncCompleted,
+                                        .mySegmentsUpdated, .myLargeSegmentsUpdated])
+        XCTAssertEqual(callbacks.values(), ["ready"])
+        XCTAssertEqual(callbacks.count("ready"), 1)
+        XCTAssertEqual(callbacks.count("update"), 0)
+        let readyMetadata = callbacks.metadata(for: "ready")
+        XCTAssertEqual(readyMetadata.count, 1, "SDK_READY must deliver its metadata exactly once")
+        let ready = try XCTUnwrap(readyMetadata.first.flatMap { $0 as? SdkReadyMetadata },
+                                  "SDK_READY must receive SdkReadyMetadata")
+        XCTAssertNil(ready.lastUpdateTimestamp)
+        XCTAssertEqual(ready.isInitialCacheLoad, true)
+    }
+
+    func testMembershipSyncCompletionWhenReadyUpdatesOnlyOnChange() throws {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting())
+        eventManager.start()
+        let callbacks = EventCallbackRecorder()
+        let callbackQueue = DispatchQueue(label: "test-membership-sync-ready-callbacks")
+        registerPinnedCallbacks(on: eventManager, callbacks: callbacks, queue: callbackQueue)
+        let registrationProcessDrain = drainQueue(named: "processQueue", from: eventManager)
+        let registrationDataDrain = drainQueue(named: "dataAccessQueue", from: eventManager)
+
+        notifyReadyPrerequisites(eventManager)
+        let readyDrain = drainQueue(named: "processQueue", from: eventManager)
+        let readyCallbackDrain = drain(callbackQueue)
+        let readyBeforeCompletion = eventManager.eventAlreadyTriggered(event: .sdkReady)
+        let typesBeforeCompletion = triggeredInternalTypes(of: eventManager)
+
+        let changedCompletion = membershipSyncCompleted(changed: true)
+        eventManager.notifyInternalEvent(changedCompletion)
+        let changedDrain = drainQueue(named: "processQueue", from: eventManager)
+        let changedCallbackDrain = drain(callbackQueue)
+        let callbacksAfterChange = callbacks.values()
+        let updateMetadataAfterChange = callbacks.metadata(for: "update")
+        let typesAfterChange = triggeredInternalTypes(of: eventManager)
+
+        eventManager.notifyInternalEvent(membershipSyncCompleted(changed: false))
+        let unchangedDrain = drainQueue(named: "processQueue", from: eventManager)
+        let unchangedCallbackDrain = drain(callbackQueue)
+        let typesAfterNoChange = triggeredInternalTypes(of: eventManager)
+        let updateMetadataAfterNoChange = callbacks.metadata(for: "update")
+        eventManager.stop()
+
+        XCTAssertEqual(registrationProcessDrain, .success)
+        XCTAssertEqual(registrationDataDrain, .success)
+        XCTAssertEqual(readyDrain, .success)
+        XCTAssertEqual(readyCallbackDrain, .success)
+        XCTAssertTrue(readyBeforeCompletion, "SDK must be ready before membership completion")
+        XCTAssertEqual(changedDrain, .success)
+        XCTAssertEqual(changedCallbackDrain, .success)
+        XCTAssertEqual(callbacksAfterChange, ["ready", "update"])
+        XCTAssertEqual(typesAfterChange, typesBeforeCompletion + [.mySegmentsSyncCompleted, .mySegmentsUpdated])
+        XCTAssertEqual(unchangedDrain, .success)
+        XCTAssertEqual(unchangedCallbackDrain, .success)
+        XCTAssertEqual(callbacks.values(), ["ready", "update"])
+        XCTAssertEqual(callbacks.count("update"), 1)
+        XCTAssertEqual(typesAfterNoChange, typesAfterChange + [.mySegmentsSyncCompleted])
+        XCTAssertEqual(updateMetadataAfterChange.count, 1, "SDK_UPDATE must deliver its metadata exactly once")
+        XCTAssertEqual(updateMetadataAfterNoChange.count, 1, "A no-change completion must not deliver update metadata")
+        let update = try XCTUnwrap(updateMetadataAfterChange.first.flatMap { $0 as? SdkUpdateMetadata },
+                                   "SDK_UPDATE must receive SdkUpdateMetadata")
+        XCTAssertTrue(update === changedCompletion.metadata as? SdkUpdateMetadata,
+                      "SDK_UPDATE must receive the supplied completion metadata")
+        XCTAssertEqual(update.type, .segmentsUpdate)
+        XCTAssertEqual(update.names, [])
+    }
+
     // MARK: Helpers
+    private func membershipSyncCompleted(changed: Bool) -> SplitInternalEventWithMetadata {
+        return SplitInternalEventWithMetadata(.mySegmentsSyncCompleted,
+                                              metadata: SdkUpdateMetadata(type: .segmentsUpdate, names: []),
+                                              extra: changed)
+    }
+
+    private func registerPinnedCallbacks(on eventManager: DefaultSplitEventsManager,
+                                         callbacks: EventCallbackRecorder,
+                                         queue: DispatchQueue) {
+        eventManager.register(event: .sdkReady,
+                              task: QueuePinnedEventTask(event: .sdkReady, queue: queue) { metadata in
+                                  callbacks.record("ready", metadata: metadata)
+                              })
+        eventManager.register(event: .sdkUpdated,
+                              task: QueuePinnedEventTask(event: .sdkUpdated, queue: queue) { metadata in
+                                  callbacks.record("update", metadata: metadata)
+                              })
+    }
+
+    private func triggeredInternalTypes(of eventManager: DefaultSplitEventsManager) -> [SplitInternalEvent] {
+        let triggered = Mirror(reflecting: eventManager).children
+            .first { $0.label == "triggered" }?.value as? [SplitInternalEventWithMetadata]
+        XCTAssertNotNil(triggered, "The events manager triggered list must exist")
+        return triggered?.map { $0.type } ?? []
+    }
+
+    private func drain(_ queue: DispatchQueue) -> DispatchTimeoutResult {
+        let drained = DispatchSemaphore(value: 0)
+        queue.async {
+            drained.signal()
+        }
+        return drained.wait(timeout: .now() + 5)
+    }
+
     private func notifyCachePrerequisites(_ eventManager: DefaultSplitEventsManager) {
         eventManager.notifyInternalEvent(.mySegmentsLoadedFromCache)
         eventManager.notifyInternalEvent(.myLargeSegmentsLoadedFromCache)
@@ -608,10 +738,18 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
 private final class EventCallbackRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var callbacks = [String]()
+    private var callbackMetadata = [(callback: String, metadata: EventMetadata?)]()
 
     func record(_ callback: String) {
         lock.lock()
         callbacks.append(callback)
+        lock.unlock()
+    }
+
+    func record(_ callback: String, metadata: EventMetadata?) {
+        lock.lock()
+        callbacks.append(callback)
+        callbackMetadata.append((callback: callback, metadata: metadata))
         lock.unlock()
     }
 
@@ -625,6 +763,33 @@ private final class EventCallbackRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return callbacks.filter { $0 == callback }.count
+    }
+
+    func metadata(for callback: String) -> [EventMetadata?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return callbackMetadata.filter { $0.callback == callback }.map { $0.metadata }
+    }
+}
+
+private final class QueuePinnedEventTask: SplitEventTask, @unchecked Sendable {
+    let event: SplitEvent
+    let runInBackground = true
+    private let queue: DispatchQueue
+    private let action: @Sendable (EventMetadata?) -> Void
+
+    init(event: SplitEvent, queue: DispatchQueue, action: @escaping @Sendable (EventMetadata?) -> Void) {
+        self.event = event
+        self.queue = queue
+        self.action = action
+    }
+
+    func takeQueue() -> DispatchQueue? {
+        return queue
+    }
+
+    func run(_ metadata: EventMetadata?) {
+        action(metadata)
     }
 }
 

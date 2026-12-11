@@ -44,17 +44,10 @@ class RetryableMySegmentsSyncWorker: BaseRetryableSyncWorker, @unchecked Sendabl
                                              mlsTill: changeNumbers.mlsChangeNumber,
                                              headers: getHeaders())
             if result.success {
-                if !isSdkReadyTriggered() {
-                    // Notifying both to trigger SDK Ready
-                    var event = SplitInternalEventWithMetadata(.mySegmentsUpdated, metadata: SdkUpdateMetadata(type: .segmentsUpdate, names: []))
-                    notifyUpdate(event)
-                    event = SplitInternalEventWithMetadata(.myLargeSegmentsUpdated, metadata: SdkUpdateMetadata(type: .segmentsUpdate, names: []))
-                    notifyUpdate(event)
-                } else if  result.msUpdated || result.mlsUpdated {
-                    // For now is not necessary specify which entity was updated
-                    let event = SplitInternalEventWithMetadata(.mySegmentsUpdated, metadata: SdkUpdateMetadata(type: .segmentsUpdate, names: []))
-                    notifyUpdate(event)
-                }
+                let event = SplitInternalEventWithMetadata(.mySegmentsSyncCompleted,
+                                                           metadata: SdkUpdateMetadata(type: .segmentsUpdate, names: []),
+                                                           extra: Bool(result.msUpdated || result.mlsUpdated))
+                notifyUpdate(event)
                 return true
             }
         } catch {
