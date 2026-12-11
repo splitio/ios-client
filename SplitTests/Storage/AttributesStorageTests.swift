@@ -434,6 +434,46 @@ class AttributesStorageTests: XCTestCase {
                     storage: storage, store: store, key: userKey)
     }
 
+    func testDestroyBeforeFirstReadAfterSetValuePreservesStoredAttributes() {
+        assertDestroyBeforeFirstReadPreservesStored { storage, key in
+            storage.set(value: "a", name: "app", forKey: key)
+            storage.set(value: "app", name: "shared", forKey: key)
+        }
+    }
+
+    func testDestroyBeforeFirstReadAfterBatchSetPreservesStoredAttributes() {
+        assertDestroyBeforeFirstReadPreservesStored { storage, key in
+            storage.set(["app": "a", "shared": "app"], forKey: key)
+        }
+    }
+
+    private func assertDestroyBeforeFirstReadPreservesStored(
+        file: StaticString = #filePath, line: UInt = #line,
+        writes: (DefaultAttributesStorage, String) -> Void) {
+        let userKey = self.userKey
+        let store = ControlledAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored", "shared": "stored"]
+        ], controlledKey: userKey)
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+        defer { store.releaseControlledRead() }
+
+        writes(storage, userKey)
+        storage.destroy(forKey: userKey)
+
+        XCTAssertEqual(store.readStarted.wait(timeout: .now() + 10), .success, file: file, line: line)
+        XCTAssertEqual(storage.getAll(forKey: userKey).count, 0, file: file, line: line)
+        store.releaseControlledRead()
+
+        let expected = ["storedOnly": "stored", "app": "a", "shared": "app"]
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline && (store.snapshot(forKey: userKey) as? [String: String]) != expected {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        assertState(memory: [:], persisted: expected,
+                    storage: storage, store: store, key: userKey, file: file, line: line)
+    }
+
     func testDestroyedLoadDoesNotOverwriteRecreatedKeyAttributes() {
         let userKey = self.userKey
         let store = SequencedAttributesStore(storedAttributes: [
