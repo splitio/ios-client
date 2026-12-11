@@ -401,16 +401,23 @@ pipeline:
                   when:
                     stageStatus: Success
               - step:
-                  type: Run
-                  name: Upload coverage
-                  identifier: upload_coverage
-                  spec:
-                    shell: Bash
-                    command: |
-                      bash .github/scripts/coverage.sh upload coverage/lcov.info
+                  name: harnessCoverage
+                  identifier: harnessCoverage
                   when:
                     stageStatus: Success
                     condition: <+execution.steps.prepare_coverage_report.output.outputVariables.HAS_COVERAGE> == "true"
+                  template:
+                    templateRef: account.codeCoverage
+                    versionLabel: v1
+                    templateInputs:
+                      type: Run
+                      spec:
+                        envVariables:
+                          patch_coverage_percent: "80"
+                          file_path: coverage/lcov.info
+                          overall_coverage_percent: ""
+                          ignore_failure: "false"
+                          exclude: "**/.build/**,**/Tests/**,**/*Tests.swift,**/*.generated.swift"
         strategy:
           matrix:
             plan:
@@ -436,29 +443,3 @@ pipeline:
         when:
           pipelineStatus: All
           condition: <+pipeline.stages.Build.status> == "SUCCEEDED" || <+pipeline.stages.Build.status> == "IGNORE_FAILED"
-    - stage:
-        name: Coverage
-        identifier: Coverage
-        description: ""
-        type: CI
-        spec:
-          cloneCodebase: true
-          platform:
-            os: MacOS
-            arch: Arm64
-          runtime:
-            type: Cloud
-            spec: {}
-          execution:
-            steps:
-              - step:
-                  type: Run
-                  name: Coverage gate
-                  identifier: coverage_gate
-                  spec:
-                    shell: Bash
-                    command: |
-                      bash .github/scripts/coverage.sh gate
-        when:
-          pipelineStatus: All
-          condition: <+pipeline.stages.Test.status> == "SUCCEEDED"
