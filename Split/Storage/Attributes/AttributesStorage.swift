@@ -28,6 +28,8 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
         var loadsInFlight = 0
         var finished = false
         var destroyedSnapshot: [String: Any]?
+        var inheritedAttributes = [String: Any]()
+        var superseded = false
     }
 
     private let inMemoryAttributes: SynchronizedDictionaryComposed<String, String>
@@ -35,6 +37,7 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
     private let timeChecker: TimeChecker
     private let inMemoryUpdateQueue = DispatchQueue(label: "split-attributes-storage-update")
     private var journals = [String: LoadJournal]()
+    private var destroyedJournals = [String: LoadJournal]()
     private var loadedKeys = Set<String>()
 
     init(persistentAttributesStorage: PersistentAttributesStorage? = nil,
@@ -52,8 +55,7 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
 
         let loadJournal: LoadJournal? = inMemoryUpdateQueue.sync {
             guard !loadedKeys.contains(key) else { return nil }
-            let journal = journals[key] ?? LoadJournal()
-            journals[key] = journal
+            let journal = makeJournal(forKey: key)
             journal.loadsInFlight += 1
             return journal
         }
@@ -64,14 +66,23 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
             journal.loadsInFlight -= 1
             guard !journal.finished else { return }
 
+            guard !journal.superseded else {
+                journal.finished = true
+                return
+            }
+
             let baseAttributes = journal.cleared ? [:] : storedAttributes.filter {
                 !journal.removed.contains($0.key)
             }
+            let inheritedAttributes = baseAttributes.merging(journal.inheritedAttributes) { _, current in current }
 
             if let destroyedSnapshot = journal.destroyedSnapshot {
                 if journal.dirty {
-                    let mergedAttributes = baseAttributes.merging(destroyedSnapshot) { _, current in current }
+                    let mergedAttributes = inheritedAttributes.merging(destroyedSnapshot) { _, current in current }
                     persist(mergedAttributes, forKey: key, clearIfEmpty: journal.cleared)
+                }
+                if destroyedJournals[key] === journal {
+                    destroyedJournals.removeValue(forKey: key)
                 }
                 journal.finished = true
                 return
@@ -79,7 +90,7 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
 
             guard journals[key] === journal else { return }
             let currentAttributes = inMemoryAttributes.values(forKey: key) ?? [:]
-            let mergedAttributes = baseAttributes.merging(currentAttributes) { _, current in current }
+            let mergedAttributes = inheritedAttributes.merging(currentAttributes) { _, current in current }
             inMemoryAttributes.set(mergedAttributes, forKey: key)
             loadedKeys.insert(key)
             journals.removeValue(forKey: key)
@@ -135,8 +146,10 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
             if let journal = journals.removeValue(forKey: key) {
                 if journal.loadsInFlight > 0 {
                     journal.destroyedSnapshot = snapshot
+                    destroyedJournals[key] = journal
                 } else if journal.dirty {
-                    persist(snapshot, forKey: key, clearIfEmpty: journal.cleared)
+                    let attributes = journal.inheritedAttributes.merging(snapshot) { _, current in current }
+                    persist(attributes, forKey: key, clearIfEmpty: journal.cleared)
                 }
             }
         }
@@ -147,15 +160,16 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
                                          cleared: Bool = false) {
         guard let persistentStorage = persistentStorage else { return }
         guard loadedKeys.contains(key) else {
-            let journal = journals[key] ?? LoadJournal()
-            journals[key] = journal
+            let journal = makeJournal(forKey: key)
             journal.dirty = true
             if let removedName = removedName {
                 journal.removed.insert(removedName)
+                journal.inheritedAttributes.removeValue(forKey: removedName)
             }
             if cleared {
                 journal.cleared = true
                 journal.removed.removeAll()
+                journal.inheritedAttributes.removeAll()
             }
             return
         }
@@ -165,6 +179,24 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
         } else {
             persistentStorage.set(inMemoryAttributes.values(forKey: key) ?? [:], forKey: key)
         }
+    }
+
+    private func makeJournal(forKey key: String) -> LoadJournal {
+        if let journal = journals[key] {
+            return journal
+        }
+
+        let journal = LoadJournal()
+        if let destroyedJournal = destroyedJournals.removeValue(forKey: key) {
+            journal.removed = destroyedJournal.removed
+            journal.cleared = destroyedJournal.cleared
+            journal.dirty = destroyedJournal.dirty
+            journal.inheritedAttributes = destroyedJournal.inheritedAttributes.merging(
+                destroyedJournal.destroyedSnapshot ?? [:]) { _, current in current }
+            destroyedJournal.superseded = true
+        }
+        journals[key] = journal
+        return journal
     }
 
     private func persist(_ attributes: [String: Any], forKey key: String, clearIfEmpty: Bool) {
