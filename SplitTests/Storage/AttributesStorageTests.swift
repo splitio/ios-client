@@ -184,13 +184,11 @@ class AttributesStorageTests: XCTestCase {
             Logger.shared.printer = savedPrinter
             Logger.shared.level = savedLevel
         }
-        let probe = ControlledPersistentAttributesStorage(storedAttributes: [userKey: ["a": "b"]])
         let storage = DefaultAttributesStorage(persistentAttributesStorage: nil,
                                                timeChecker: TimeChecker.forTesting())
 
         storage.loadLocal(forKey: userKey)
 
-        XCTAssertEqual(probe.readCount(forKey: userKey), 0)
         XCTAssertEqual(loadTimingLogCount(in: printer), 0)
     }
 
