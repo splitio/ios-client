@@ -30,9 +30,14 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     private let dataAccessQueue: DispatchQueue
     private var isStarted: Bool
     private let timeChecker: TimeChecker
+    private let requiresAttributesLoadedFromCache: Bool
+    private var deferredReadyMetadata: SdkReadyMetadata?
 
-    init(config: SplitClientConfig, timeChecker: TimeChecker) {
+    init(config: SplitClientConfig,
+         timeChecker: TimeChecker,
+         requiresAttributesLoadedFromCache: Bool = false) {
         self.timeChecker = timeChecker
+        self.requiresAttributesLoadedFromCache = requiresAttributesLoadedFromCache
         self.processQueue = DispatchQueue(label: "split-evt-mngr-process")
         self.dataAccessQueue = DispatchQueue(label: "split-evt-mngr-data", target: DispatchQueue.general)
         self.isStarted = false
@@ -176,6 +181,11 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
                     
                     trigger(event: SplitEventWithMetadata(type: .sdkReadyFromCache, metadata: SdkReadyFromCacheMetadata(lastUpdateTimestamp: lastUpdateTimestamp, isInitialCacheLoad: false)))
                 }
+                if event.type == .attributesLoadedFromCache,
+                   let metadata = deferredReadyMetadata {
+                    deferredReadyMetadata = nil
+                    triggerSdkReadyIfNeeded(metadata)
+                }
             case .splitKilledNotification:
                 // MARK: KILLED NOTIF (SDK UPDATE)
                 if isTriggered(external: .sdkReady) {
@@ -200,6 +210,11 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
            isTriggered(internal: .splitsUpdated),
            isTriggered(internal: .myLargeSegmentsUpdated),
            !isTriggered(external: .sdkReady) {
+            if requiresAttributesLoadedFromCache,
+               !isTriggered(internal: .attributesLoadedFromCache) {
+                deferredReadyMetadata = metadata
+                return
+            }
             if !isTriggered(external: .sdkReadyFromCache) {
                 
                 // MARK: READY FROM CACHE - FRESH INSTALL
