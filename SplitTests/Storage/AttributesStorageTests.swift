@@ -329,8 +329,221 @@ class AttributesStorageTests: XCTestCase {
         XCTAssertEqual(attributes["single"] as? String, "new-single")
     }
 
+    func testPendingReadRemoveIsNotRestoredAndPersists() {
+        let userKey = self.userKey
+        let store = ControlledAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored", "shared": "stored"]
+        ], controlledKey: userKey)
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+        let loadGroup = DispatchGroup()
+        defer {
+            store.releaseControlledRead()
+            _ = loadGroup.wait(timeout: .now() + 15)
+        }
+
+        DispatchQueue.global().async(group: loadGroup) {
+            storage.loadLocal(forKey: userKey)
+        }
+        XCTAssertEqual(store.readStarted.wait(timeout: .now() + 10), .success)
+        storage.remove(name: "shared", forKey: userKey)
+        store.releaseControlledRead()
+        XCTAssertEqual(loadGroup.wait(timeout: .now() + 15), .success)
+
+        assertState(memory: ["storedOnly": "stored"],
+                    persisted: ["storedOnly": "stored"],
+                    storage: storage, store: store, key: userKey)
+    }
+
+    func testPendingReadClearIsNotRestored() {
+        assertPendingReadClear(settingFreshValue: false)
+        assertPendingReadClear(settingFreshValue: true)
+    }
+
+    func testPendingReadUpdatePersistsMergedAndSurvivesRecreation() {
+        let userKey = self.userKey
+        let store = ControlledAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored", "shared": "stored"]
+        ], controlledKey: userKey)
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+        let loadGroup = DispatchGroup()
+        defer {
+            store.releaseControlledRead()
+            _ = loadGroup.wait(timeout: .now() + 15)
+        }
+
+        DispatchQueue.global().async(group: loadGroup) {
+            storage.loadLocal(forKey: userKey)
+        }
+        XCTAssertEqual(store.readStarted.wait(timeout: .now() + 10), .success)
+        storage.set(["app": "a", "shared": "app"], forKey: userKey)
+        storage.set(value: "v", name: "single", forKey: userKey)
+        store.releaseControlledRead()
+        XCTAssertEqual(loadGroup.wait(timeout: .now() + 15), .success)
+
+        assertState(memory: ["storedOnly": "stored", "app": "a", "single": "v", "shared": "app"],
+                    persisted: ["storedOnly": "stored", "app": "a", "single": "v", "shared": "app"],
+                    storage: storage, store: store, key: userKey)
+
+        storage.set(value: "later", name: "shared", forKey: userKey)
+        assertState(memory: ["storedOnly": "stored", "app": "a", "single": "v", "shared": "later"],
+                    persisted: ["storedOnly": "stored", "app": "a", "single": "v", "shared": "later"],
+                    storage: storage, store: store, key: userKey)
+    }
+
+    func testUpdateBeforeReadDoesNotOverwriteStoredOnlyKeys() {
+        let userKey = self.userKey
+        let store = ControlledAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored"]
+        ])
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+
+        storage.set(value: "a", name: "app", forKey: userKey)
+        storage.loadLocal(forKey: userKey)
+
+        assertState(memory: ["storedOnly": "stored", "app": "a"],
+                    persisted: ["storedOnly": "stored", "app": "a"],
+                    storage: storage, store: store, key: userKey)
+    }
+
+    func testDestroyDuringPendingReadDoesNotInstallAndKeepsWrites() {
+        let userKey = self.userKey
+        let store = ControlledAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored"]
+        ], controlledKey: userKey)
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+        let loadGroup = DispatchGroup()
+        defer {
+            store.releaseControlledRead()
+            _ = loadGroup.wait(timeout: .now() + 15)
+        }
+
+        DispatchQueue.global().async(group: loadGroup) {
+            storage.loadLocal(forKey: userKey)
+        }
+        XCTAssertEqual(store.readStarted.wait(timeout: .now() + 10), .success)
+        storage.set(value: "a", name: "app", forKey: userKey)
+        storage.destroy(forKey: userKey)
+        store.releaseControlledRead()
+        XCTAssertEqual(loadGroup.wait(timeout: .now() + 15), .success)
+
+        assertState(memory: [:], persisted: ["storedOnly": "stored", "app": "a"],
+                    storage: storage, store: store, key: userKey)
+    }
+
+    private func assertPendingReadClear(settingFreshValue: Bool) {
+        let userKey = self.userKey
+        let store = ControlledAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored"]
+        ], controlledKey: userKey)
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+        let loadGroup = DispatchGroup()
+        defer {
+            store.releaseControlledRead()
+            _ = loadGroup.wait(timeout: .now() + 15)
+        }
+
+        DispatchQueue.global().async(group: loadGroup) {
+            storage.loadLocal(forKey: userKey)
+        }
+        XCTAssertEqual(store.readStarted.wait(timeout: .now() + 10), .success)
+        storage.clear(forKey: userKey)
+        if settingFreshValue {
+            storage.set(value: "fresh", name: "fresh", forKey: userKey)
+        }
+        store.releaseControlledRead()
+        XCTAssertEqual(loadGroup.wait(timeout: .now() + 15), .success)
+
+        let expected = settingFreshValue ? ["fresh": "fresh"] : [:]
+        assertState(memory: expected, persisted: expected,
+                    storage: storage, store: store, key: userKey)
+    }
+
+    private func assertState(memory expectedMemory: [String: String],
+                             persisted expectedPersisted: [String: String],
+                             storage: DefaultAttributesStorage,
+                             store: ControlledAttributesStore,
+                             key: String,
+                             file: StaticString = #filePath,
+                             line: UInt = #line) {
+        XCTAssertEqual(storage.getAll(forKey: key) as? [String: String], expectedMemory,
+                       file: file, line: line)
+        XCTAssertEqual((store.snapshot(forKey: key) ?? [:]) as? [String: String], expectedPersisted,
+                       file: file, line: line)
+
+        let recreated = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                                 timeChecker: TimeChecker.forTesting())
+        recreated.loadLocal(forKey: key)
+        XCTAssertEqual(recreated.getAll(forKey: key) as? [String: String], expectedPersisted,
+                       file: file, line: line)
+    }
+
     override func tearDown() {
 
+    }
+}
+
+private final class ControlledAttributesStore: PersistentAttributesStorage, @unchecked Sendable {
+    let readStarted = DispatchSemaphore(value: 0)
+    private let readRelease = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var storedAttributes: [String: [String: Any]]
+    private let controlledKey: String?
+    private var blockedReadStarted = false
+    private var readReleased = false
+
+    init(storedAttributes: [String: [String: Any]], controlledKey: String? = nil) {
+        self.storedAttributes = storedAttributes
+        self.controlledKey = controlledKey
+    }
+
+    func releaseControlledRead() {
+        lock.lock()
+        if readReleased {
+            lock.unlock()
+            return
+        }
+        readReleased = true
+        lock.unlock()
+        readRelease.signal()
+    }
+
+    func snapshot(forKey key: String) -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedAttributes[key]
+    }
+
+    func set(_ attributes: [String: Any], forKey key: String) {
+        lock.lock()
+        storedAttributes[key] = attributes
+        lock.unlock()
+    }
+
+    func getAll(forKey key: String) -> [String: Any]? {
+        lock.lock()
+        let snapshot = storedAttributes[key]
+        let shouldBlock = key == controlledKey && !blockedReadStarted
+        if shouldBlock {
+            blockedReadStarted = true
+        }
+        lock.unlock()
+
+        if shouldBlock {
+            readStarted.signal()
+            _ = readRelease.wait(timeout: .now() + 20)
+        }
+        return snapshot
+    }
+
+    func clear(forKey key: String) {
+        lock.lock()
+        storedAttributes.removeValue(forKey: key)
+        lock.unlock()
     }
 }
 
