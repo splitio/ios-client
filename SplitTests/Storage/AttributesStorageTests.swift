@@ -434,6 +434,50 @@ class AttributesStorageTests: XCTestCase {
                     storage: storage, store: store, key: userKey)
     }
 
+    func testDestroyedLoadDoesNotOverwriteRecreatedKeyAttributes() {
+        let userKey = self.userKey
+        let store = SequencedAttributesStore(storedAttributes: [
+            userKey: ["storedOnly": "stored", "shared": "stored"]
+        ])
+        let storage = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                               timeChecker: TimeChecker.forTesting())
+        let firstLoad = DispatchGroup()
+        let secondLoad = DispatchGroup()
+        defer {
+            store.releaseSecondRead()
+            store.releaseFirstRead()
+            _ = secondLoad.wait(timeout: .now() + 15)
+            _ = firstLoad.wait(timeout: .now() + 15)
+        }
+
+        storage.set(["shared": "old", "oldOnly": "old"], forKey: userKey)
+        DispatchQueue.global().async(group: firstLoad) {
+            storage.loadLocal(forKey: userKey)
+        }
+        XCTAssertEqual(store.firstReadStarted.wait(timeout: .now() + 10), .success)
+        storage.destroy(forKey: userKey)
+
+        storage.set(["shared": "new", "newOnly": "new"], forKey: userKey)
+        DispatchQueue.global().async(group: secondLoad) {
+            storage.loadLocal(forKey: userKey)
+        }
+        XCTAssertEqual(store.secondReadStarted.wait(timeout: .now() + 10), .success)
+        store.releaseSecondRead()
+        XCTAssertEqual(secondLoad.wait(timeout: .now() + 15), .success)
+        store.releaseFirstRead()
+        XCTAssertEqual(firstLoad.wait(timeout: .now() + 15), .success)
+
+        let expected = ["storedOnly": "stored", "shared": "new",
+                        "oldOnly": "old", "newOnly": "new"]
+        XCTAssertEqual(storage.getAll(forKey: userKey) as? [String: String], expected)
+        XCTAssertEqual(store.snapshot(forKey: userKey) as? [String: String], expected)
+
+        let recreated = DefaultAttributesStorage(persistentAttributesStorage: store,
+                                                 timeChecker: TimeChecker.forTesting())
+        recreated.loadLocal(forKey: userKey)
+        XCTAssertEqual(recreated.getAll(forKey: userKey) as? [String: String], expected)
+    }
+
     private func assertPendingReadClear(settingFreshValue: Bool) {
         let userKey = self.userKey
         let store = ControlledAttributesStore(storedAttributes: [
@@ -484,6 +528,63 @@ class AttributesStorageTests: XCTestCase {
 
     override func tearDown() {
 
+    }
+}
+
+private final class SequencedAttributesStore: PersistentAttributesStorage, @unchecked Sendable {
+    let firstReadStarted = DispatchSemaphore(value: 0)
+    let secondReadStarted = DispatchSemaphore(value: 0)
+    private let firstReadRelease = DispatchSemaphore(value: 0)
+    private let secondReadRelease = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var storedAttributes: [String: [String: Any]]
+    private var readCount = 0
+
+    init(storedAttributes: [String: [String: Any]]) {
+        self.storedAttributes = storedAttributes
+    }
+
+    func releaseFirstRead() {
+        firstReadRelease.signal()
+    }
+
+    func releaseSecondRead() {
+        secondReadRelease.signal()
+    }
+
+    func snapshot(forKey key: String) -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedAttributes[key]
+    }
+
+    func set(_ attributes: [String: Any], forKey key: String) {
+        lock.lock()
+        storedAttributes[key] = attributes
+        lock.unlock()
+    }
+
+    func getAll(forKey key: String) -> [String: Any]? {
+        lock.lock()
+        readCount += 1
+        let currentRead = readCount
+        let snapshot = storedAttributes[key]
+        lock.unlock()
+
+        if currentRead == 1 {
+            firstReadStarted.signal()
+            _ = firstReadRelease.wait(timeout: .now() + 20)
+        } else if currentRead == 2 {
+            secondReadStarted.signal()
+            _ = secondReadRelease.wait(timeout: .now() + 20)
+        }
+        return snapshot
+    }
+
+    func clear(forKey key: String) {
+        lock.lock()
+        storedAttributes.removeValue(forKey: key)
+        lock.unlock()
     }
 }
 
