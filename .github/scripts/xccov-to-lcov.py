@@ -29,8 +29,6 @@ def convert(text):
         segments = normalized_path.split("/")
         if "SplitTests" in segments or "Tests" in segments:
             continue
-        if segments[-1].endswith(("Test.swift", "Tests.swift")):
-            continue
         if not lines:
             continue
         body = ["SF:%s" % path]

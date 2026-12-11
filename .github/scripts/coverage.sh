@@ -23,8 +23,6 @@ case "${1:-}" in
             --exclude='**/.build/**' \
             --exclude='**/Tests/**' \
             --exclude='**/SplitTests/**' \
-            --exclude='**/*Test.swift' \
-            --exclude='**/*Tests.swift' \
             --exclude='**/*.generated.swift'
         ;;
     gate)
