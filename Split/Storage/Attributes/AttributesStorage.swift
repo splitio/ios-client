@@ -62,6 +62,10 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
         guard let journal = loadJournal else { return }
 
         let storedAttributes = persistentStorage.getAll(forKey: key) ?? [:]
+        completeLoad(journal, storedAttributes: storedAttributes, forKey: key)
+    }
+
+    private func completeLoad(_ journal: LoadJournal, storedAttributes: [String: Any], forKey key: String) {
         inMemoryUpdateQueue.sync {
             journal.loadsInFlight -= 1
             guard !journal.finished else { return }
@@ -147,9 +151,14 @@ class DefaultAttributesStorage: AttributesStorage, @unchecked Sendable {
                 if journal.loadsInFlight > 0 {
                     journal.destroyedSnapshot = snapshot
                     destroyedJournals[key] = journal
-                } else if journal.dirty {
-                    let attributes = journal.inheritedAttributes.merging(snapshot) { _, current in current }
-                    persist(attributes, forKey: key, clearIfEmpty: journal.cleared)
+                } else if journal.dirty, let persistentStorage = persistentStorage {
+                    journal.destroyedSnapshot = snapshot
+                    journal.loadsInFlight += 1
+                    destroyedJournals[key] = journal
+                    DispatchQueue.global(qos: .utility).async { [self] in
+                        let storedAttributes = persistentStorage.getAll(forKey: key) ?? [:]
+                        completeLoad(journal, storedAttributes: storedAttributes, forKey: key)
+                    }
                 }
             }
         }
