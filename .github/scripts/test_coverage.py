@@ -25,8 +25,6 @@ class TestConverterFilters(unittest.TestCase):
             "/tmp/harness/SplitTests/Helpers/IntegrationHelper.swift",
             "Tests/PackageResolution/PackageResolutionTests.swift",
             "SplitTests/DatesTests.swift",
-            "/tmp/harness/Split/Events/SplitEventsManagerTest.swift",
-            "/tmp/harness/Split/Events/SplitEventsManagerTests.swift",
             "Tests/Helpers/IntegrationHelper.swift",
             r"C:\tmp\harness\SplitTests\Helpers\WindowsHelper.swift",
         ]
@@ -44,10 +42,6 @@ Tests/PackageResolution/PackageResolutionTests.swift:
   50: 1
 SplitTests/DatesTests.swift:
   60: 1
-/tmp/harness/Split/Events/SplitEventsManagerTest.swift:
-  70: 1
-/tmp/harness/Split/Events/SplitEventsManagerTests.swift:
-  80: 1
 Tests/Helpers/IntegrationHelper.swift:
   90: 1
 C:\\tmp\\harness\\SplitTests\\Helpers\\WindowsHelper.swift:
@@ -65,6 +59,23 @@ C:\\tmp\\harness\\SplitTests\\Helpers\\WindowsHelper.swift:
         )
         for path in test_paths:
             self.assertNotIn(path, output)
+
+    def test_preserves_production_dto_with_test_suffix(self):
+        text = """\
+/tmp/harness/Split/Impressions/ImpressionsTest.swift:
+  10: 1
+  11: 0
+"""
+
+        output = xccov_to_lcov.convert(text)
+
+        self.assertEqual(
+            output,
+            "SF:/tmp/harness/Split/Impressions/ImpressionsTest.swift\n"
+            "DA:10,1\n"
+            "DA:11,0\n"
+            "end_of_record\n",
+        )
 
 
 class TestConverterCommandLine(unittest.TestCase):
@@ -193,8 +204,6 @@ sys.exit(92)
                 "--exclude=**/.build/**",
                 "--exclude=**/Tests/**",
                 "--exclude=**/SplitTests/**",
-                "--exclude=**/*Test.swift",
-                "--exclude=**/*Tests.swift",
                 "--exclude=**/*.generated.swift",
             ]],
         )
