@@ -248,6 +248,49 @@ class ByKeyFacadeTest: XCTestCase {
         XCTAssertEqual(recorder.events, ["load", "attributesLoadedFromCache"])
     }
 
+    func testLoadAttributesFromCacheDoesNotRetainFacadeOrNotifyAfterDestroy() {
+        let key = buildKey(0)
+        let attributesStorage = ByKeyAttributesStorageStub(userKey: key.matchingKey,
+                                                           attributesStorage: AttributesStorageStub())
+        let eventsManager = SplitEventsManagerStub()
+        let group = ByKeyComponentGroup(splitClient: SplitClientStub(),
+                                        eventsManager: eventsManager,
+                                        mySegmentsSynchronizer: MySegmentsSynchronizerStub(),
+                                        attributesStorage: attributesStorage)
+        let loadStarted = DispatchSemaphore(value: 0)
+        let loadRelease = DispatchSemaphore(value: 0)
+        let loadFinished = DispatchSemaphore(value: 0)
+        let attributesNotification = expectation(description: "Attributes notification after destroy")
+        attributesNotification.isInverted = true
+        weak var weakFacade: DefaultByKeyFacade?
+        defer { loadRelease.signal() }
+
+        attributesStorage.loadLocalCallback = {
+            loadStarted.signal()
+            _ = loadRelease.wait(timeout: .now() + 5)
+            loadFinished.signal()
+        }
+        eventsManager.notifyInternalEventCallback = { event in
+            guard case .attributesLoadedFromCache = event else { return }
+            attributesNotification.fulfill()
+        }
+
+        autoreleasepool {
+            let facade = DefaultByKeyFacade(timeChecker: TimeChecker.forTesting())
+            weakFacade = facade
+            facade.append(group, forKey: key)
+            facade.loadAttributesFromCache(forKey: key.matchingKey)
+            XCTAssertEqual(loadStarted.wait(timeout: .now() + 10), .success)
+            _ = facade.removeAndCount(forKey: key)
+        }
+
+        XCTAssertNil(weakFacade)
+        loadRelease.signal()
+        XCTAssertEqual(loadFinished.wait(timeout: .now() + 15), .success)
+        wait(for: [attributesNotification], timeout: 0.5)
+        XCTAssertTrue(attributesStorage.loadLocalCalled)
+    }
+
     private func setupTest(_ test: (Key) -> Void) {
         for i in 0..<5 {
             test(buildKey(i))
