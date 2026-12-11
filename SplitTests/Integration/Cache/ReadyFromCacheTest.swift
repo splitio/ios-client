@@ -541,6 +541,78 @@ class ReadyFromCacheTest: XCTestCase {
                                       result: result)
     }
 
+    func testAdditionalKeyReadinessWaitsForBlockedPersistentAttributesRead() {
+        let attributesDao = Issue68ControlledAttributesDao(persistedAttributes: [
+            issue68DefaultKey: issue68PersistedAttributes,
+            issue68AdditionalKey: issue68PersistedAttributes
+        ])
+        let defaultReadStarted = attributesDao.readStartedSemaphore(forKey: issue68DefaultKey)
+        let splitDatabase = makeIssue68Database(attributesDao: attributesDao)
+        let builder = makeIssue68Builder(database: splitDatabase)
+        let result = Issue68ControlledCallResult()
+        let recorder = Issue68ReadyRecorder()
+        let readReleased = Atomic(false)
+        let buildGroup = DispatchGroup()
+        let callGroup = DispatchGroup()
+        defer {
+            readReleased.set(true)
+            attributesDao.releaseControlledRead()
+            _ = callGroup.wait(timeout: .now() + 15)
+            _ = buildGroup.wait(timeout: .now() + 15)
+            XCTAssertEqual(result.destroyClients(), .success, "Clients must be destroyed after releasing the read")
+        }
+
+        DispatchQueue.global().async(group: buildGroup) {
+            result.setFactory(builder.build())
+        }
+        XCTAssertEqual(buildGroup.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(defaultReadStarted.wait(timeout: .now() + 10), .success)
+        assertIssue68DummyCache(on: result.factory?.client)
+
+        globalCacheReadyFired.set(true)
+        attributesDao.arm(controlledKey: issue68AdditionalKey)
+        DispatchQueue.global().async(group: callGroup) {
+            result.createClient(matchingKey: issue68AdditionalKey)
+        }
+        XCTAssertEqual(attributesDao.controlledReadStarted.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(callGroup.wait(timeout: .now() + 10), .success)
+        guard let client = result.client else {
+            XCTFail("The additional client must be created")
+            return
+        }
+
+        let prematureReady = XCTestExpectation(description: "Ready before persistent attributes loaded")
+        prematureReady.isInverted = true
+        let cacheReadyExp = XCTestExpectation(description: "Additional client cache ready")
+        let readyExp = XCTestExpectation(description: "Additional client ready")
+        client.on(event: .sdkReadyFromCache) {
+            recorder.record(event: "cache", attributes: client.getAttributes())
+            if !readReleased.value {
+                prematureReady.fulfill()
+            }
+            cacheReadyExp.fulfill()
+        }
+        client.on(event: .sdkReady) {
+            recorder.record(event: "ready", attributes: client.getAttributes())
+            if !readReleased.value {
+                prematureReady.fulfill()
+            }
+            readyExp.fulfill()
+        }
+
+        wait(for: [prematureReady], timeout: 3)
+        readReleased.set(true)
+        attributesDao.releaseControlledRead()
+        wait(for: [cacheReadyExp, readyExp], timeout: 10)
+
+        XCTAssertEqual(recorder.events, ["cache", "ready"])
+        XCTAssertEqual(recorder.attributeSnapshots.count, 2)
+        for attributes in recorder.attributeSnapshots {
+            XCTAssertEqual(attributes as? [String: String], issue68PersistedAttributes)
+        }
+        XCTAssertEqual(attributesDao.controlledReadCount, 1)
+    }
+
     private func observeIssue68NonBlockingCall(path: Issue68ControlledPath,
                                                attributesDao: Issue68ControlledAttributesDao,
                                                callGroup: DispatchGroup,
@@ -788,6 +860,31 @@ class ReadyFromCacheTest: XCTestCase {
 private enum Issue68ControlledPath {
     case defaultKey
     case additionalKey
+}
+
+private final class Issue68ReadyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedEvents = [String]()
+    private var recordedAttributes = [[String: Any]]()
+
+    var events: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedEvents
+    }
+
+    var attributeSnapshots: [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedAttributes
+    }
+
+    func record(event: String, attributes: [String: Any]?) {
+        lock.lock()
+        recordedEvents.append(event)
+        recordedAttributes.append(attributes ?? [:])
+        lock.unlock()
+    }
 }
 
 private final class Issue68ControlledCallResult: @unchecked Sendable {
