@@ -450,7 +450,7 @@ class AttributesStorageTests: XCTestCase {
             _ = firstLoad.wait(timeout: .now() + 15)
         }
 
-        storage.set(["shared": "old", "oldOnly": "old"], forKey: userKey)
+        storage.set(["shared": "old", "oldOnly": "old", "removedByNew": "old"], forKey: userKey)
         DispatchQueue.global().async(group: firstLoad) {
             storage.loadLocal(forKey: userKey)
         }
@@ -458,6 +458,7 @@ class AttributesStorageTests: XCTestCase {
         storage.destroy(forKey: userKey)
 
         storage.set(["shared": "new", "newOnly": "new"], forKey: userKey)
+        storage.remove(name: "removedByNew", forKey: userKey)
         DispatchQueue.global().async(group: secondLoad) {
             storage.loadLocal(forKey: userKey)
         }
