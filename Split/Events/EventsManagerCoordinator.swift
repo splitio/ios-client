@@ -32,7 +32,7 @@ class MainSplitEventsManager: SplitEventsManagerCoordinator, @unchecked Sendable
         if !eventsToHandle.contains(event.type) {
             return
         }
-        queue.async { [weak self] in
+        queue.sync { [weak self] in
             guard let self = self else { return }
 
             self.triggered.insert(event.type)
@@ -56,6 +56,10 @@ class MainSplitEventsManager: SplitEventsManagerCoordinator, @unchecked Sendable
 
     func eventAlreadyTriggered(event: SplitEvent) -> Bool {
         return defaultManager?.eventAlreadyTriggered(event: event) ?? false
+    }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        return defaultManager?.eventAlreadyTriggeredForSync(event: event) ?? false
     }
 
     func add(_ manager: SplitEventsManager, forKey key: Key) {
