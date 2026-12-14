@@ -80,11 +80,21 @@ class DefaultByKeyFacade: ByKeyFacade, @unchecked Sendable {
     }
 
     func loadAttributesFromCache(forKey key: String) {
-        doInAll(forMatchingKey: key) { group in
-            group.attributesStorage.loadLocal()
-            group.eventsManager.notifyInternalEvent(.attributesLoadedFromCache)
+        let groups = byKeyComponents.values(forMatchingKey: key)
+        let timeChecker = self.timeChecker
+        DispatchQueue.general.async { [weak self] in
+            guard self != nil else { return }
+            var didLoadAttributes = false
+            for group in groups {
+                guard self?.isRegistered(group, forMatchingKey: key) == true else { continue }
+                didLoadAttributes = true
+                group.attributesStorage.loadLocal()
+                guard self?.isRegistered(group, forMatchingKey: key) == true else { continue }
+                group.eventsManager.notifyInternalEvent(.attributesLoadedFromCache)
+            }
+            guard didLoadAttributes else { return }
+            timeChecker.logInterval("Time until attributes loaded from cache")
         }
-        timeChecker.logInterval("Time until attributes loaded from cache")
     }
 
     func startPeriodicSync() {
@@ -176,6 +186,12 @@ class DefaultByKeyFacade: ByKeyFacade, @unchecked Sendable {
 
     func isEmpty() -> Bool {
         return byKeyComponents.count == 0
+    }
+
+    private func isRegistered(_ group: ByKeyComponentGroup, forMatchingKey key: String) -> Bool {
+        byKeyComponents.values(forMatchingKey: key).contains {
+            $0.eventsManager === group.eventsManager
+        }
     }
 
     private func doInAll(_ action: (ByKeyComponentGroup) -> Void) {

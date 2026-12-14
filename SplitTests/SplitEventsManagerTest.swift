@@ -94,6 +94,11 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
         eventManager.stop()
     }
 
+    func testUpdateDrivenReadyWaitsForAttributesWhenRequired() {
+        assertReadyWaitsForAttributes(sendCachePrerequisites: false, expectedInitialCacheLoad: true)
+        assertReadyWaitsForAttributes(sendCachePrerequisites: true, expectedInitialCacheLoad: false)
+    }
+
     func testSdkReadyFromCacheAndReadyTimeout() {
 
         let config: SplitClientConfig = SplitClientConfig()
@@ -697,6 +702,57 @@ class SplitEventsManagerTest: XCTestCase, @unchecked Sendable {
             drained.signal()
         }
         return drained.wait(timeout: .now() + 5)
+    }
+
+    private func assertReadyWaitsForAttributes(sendCachePrerequisites: Bool,
+                                               expectedInitialCacheLoad: Bool,
+                                               file: StaticString = #filePath,
+                                               line: UInt = #line) {
+        let eventManager = DefaultSplitEventsManager(config: SplitClientConfig(),
+                                                      timeChecker: TimeChecker.forTesting(),
+                                                      requiresAttributesLoadedFromCache: true)
+        let callbacks = EventCallbackRecorder()
+        let prematureEvent = XCTestExpectation(description: "Ready before attributes loaded")
+        prematureEvent.isInverted = true
+        let cacheExp = XCTestExpectation(description: "Cache ready after attributes loaded")
+        let readyExp = XCTestExpectation(description: "Ready after attributes loaded")
+        let attributesSent = Atomic(false)
+        defer { eventManager.stop() }
+
+        eventManager.register(event: .sdkReadyFromCache,
+                              task: SplitEventActionTask(action: { (metadata: SdkReadyFromCacheMetadata) in
+                                  XCTAssertEqual(metadata.isInitialCacheLoad, expectedInitialCacheLoad,
+                                                 file: file, line: line)
+                                  callbacks.record("cache")
+                                  if !attributesSent.value {
+                                      prematureEvent.fulfill()
+                                  }
+                                  cacheExp.fulfill()
+                              }, event: .sdkReadyFromCache, runInBackground: false, queue: nil))
+        eventManager.register(event: .sdkReady,
+                              task: SplitEventActionTask(action: { (_: SdkReadyMetadata) in
+                                  callbacks.record("ready")
+                                  if !attributesSent.value {
+                                      prematureEvent.fulfill()
+                                  }
+                                  readyExp.fulfill()
+                              }, event: .sdkReady, runInBackground: false, queue: nil))
+        eventManager.start()
+
+        if sendCachePrerequisites {
+            eventManager.notifyInternalEvent(.mySegmentsLoadedFromCache)
+            eventManager.notifyInternalEvent(.myLargeSegmentsLoadedFromCache)
+            eventManager.notifyInternalEvent(.splitsLoadedFromCache)
+        }
+        notifyReadyPrerequisites(eventManager)
+        wait(for: [prematureEvent], timeout: 0.5)
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReadyFromCache), file: file, line: line)
+        XCTAssertFalse(eventManager.eventAlreadyTriggered(event: .sdkReady), file: file, line: line)
+
+        attributesSent.set(true)
+        eventManager.notifyInternalEvent(.attributesLoadedFromCache)
+        wait(for: [cacheExp, readyExp], timeout: expectationTimeOut)
+        XCTAssertEqual(callbacks.values(), ["cache", "ready"], file: file, line: line)
     }
 
     private func notifyCachePrerequisites(_ eventManager: DefaultSplitEventsManager) {
