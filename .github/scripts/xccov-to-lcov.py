@@ -25,6 +25,10 @@ def convert(text):
         records.append(current)
     chunks = []
     for path, lines in records:
+        normalized_path = path.replace("\\", "/")
+        segments = normalized_path.split("/")
+        if "SplitTests" in segments or "Tests" in segments:
+            continue
         if not lines:
             continue
         body = ["SF:%s" % path]
