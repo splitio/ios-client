@@ -11,6 +11,10 @@ import Foundation
 import XCTest
 @testable import Split
 
+private let issue68DefaultKey = "issue68-default"
+private let issue68AdditionalKey = "issue68-additional"
+private let issue68PersistedAttributes = ["source": "persisted", "shared": "stored"]
+
 class ReadyFromCacheTest: XCTestCase {
     var globalCacheReadyFired: Atomic<Bool>!
     var globalReadyFired : Atomic<Bool>!
@@ -438,6 +442,9 @@ class ReadyFromCacheTest: XCTestCase {
         let client = factory.client
 
         client.on(event: SplitEvent.sdkReadyFromCache) {
+            if enabled {
+                XCTAssertEqual(client.getAttribute(name: "isEnabled") as? Bool, true)
+            }
             cacheReadyExp.fulfill()
             cacheReadyFired = true
         }
@@ -464,6 +471,222 @@ class ReadyFromCacheTest: XCTestCase {
         XCTAssertEqual(treatment, treatmentCache)
 
         client.destroy()
+    }
+
+    func testDefaultKeyBuildReturnsWhilePersistentAttributesReadIsPending() {
+        let attributesDao = Issue68ControlledAttributesDao(persistedAttributes: [
+            issue68DefaultKey: issue68PersistedAttributes,
+            issue68AdditionalKey: issue68PersistedAttributes
+        ])
+        attributesDao.arm(controlledKey: issue68DefaultKey)
+        let splitDatabase = makeDatabase(attributesDao: attributesDao)
+        let builder = makeBuilder(database: splitDatabase)
+        let result = Issue68ControlledCallResult()
+        let callGroup = DispatchGroup()
+        defer {
+            attributesDao.releaseControlledRead()
+            _ = callGroup.wait(timeout: .now() + 15)
+            XCTAssertEqual(result.destroyClients(), .success, "Clients must be destroyed after releasing the read")
+        }
+
+        DispatchQueue.global().async(group: callGroup) {
+            result.setFactory(builder.build())
+        }
+        observeNonBlockingCall(path: .defaultKey,
+                               attributesDao: attributesDao,
+                               callGroup: callGroup,
+                               result: result)
+    }
+
+    func testAdditionalKeyClientReturnsWhilePersistentAttributesReadIsPending() {
+        let attributesDao = Issue68ControlledAttributesDao(persistedAttributes: [
+            issue68DefaultKey: issue68PersistedAttributes,
+            issue68AdditionalKey: issue68PersistedAttributes
+        ])
+        let defaultReadStarted = attributesDao.readStartedSemaphore(forKey: issue68DefaultKey)
+        let splitDatabase = makeDatabase(attributesDao: attributesDao)
+        let builder = makeBuilder(database: splitDatabase)
+        let result = Issue68ControlledCallResult()
+        let buildGroup = DispatchGroup()
+        let callGroup = DispatchGroup()
+        defer {
+            attributesDao.releaseControlledRead()
+            _ = callGroup.wait(timeout: .now() + 15)
+            _ = buildGroup.wait(timeout: .now() + 15)
+            XCTAssertEqual(result.destroyClients(), .success, "Clients must be destroyed after releasing the read")
+        }
+
+        DispatchQueue.global().async(group: buildGroup) {
+            result.setFactory(builder.build())
+        }
+        let buildResult = buildGroup.wait(timeout: .now() + 15)
+        let defaultReadResult = defaultReadStarted.wait(timeout: .now() + 10)
+        XCTAssertEqual(buildResult, .success, "The default-key build must complete before the additional-key call")
+        XCTAssertEqual(defaultReadResult, .success, "The default-key persisted read must start")
+        XCTAssertNotNil(result.factory)
+        XCTAssertEqual(attributesDao.readCount(forKey: issue68DefaultKey), 1,
+                       "The default-key persisted read must be reached exactly once")
+        guard buildResult == .success, defaultReadResult == .success, result.factory != nil else {
+            return
+        }
+        assertDummyCache(on: result.factory?.client)
+
+        attributesDao.arm(controlledKey: issue68AdditionalKey)
+        DispatchQueue.global().async(group: callGroup) {
+            result.createClient(matchingKey: issue68AdditionalKey)
+        }
+        observeNonBlockingCall(path: .additionalKey,
+                               attributesDao: attributesDao,
+                               callGroup: callGroup,
+                               result: result)
+    }
+
+    func testAdditionalKeyReadinessWaitsForBlockedPersistentAttributesRead() {
+        let attributesDao = Issue68ControlledAttributesDao(persistedAttributes: [
+            issue68DefaultKey: issue68PersistedAttributes,
+            issue68AdditionalKey: issue68PersistedAttributes
+        ])
+        let defaultReadStarted = attributesDao.readStartedSemaphore(forKey: issue68DefaultKey)
+        let splitDatabase = makeDatabase(attributesDao: attributesDao)
+        let builder = makeBuilder(database: splitDatabase)
+        let result = Issue68ControlledCallResult()
+        let recorder = Issue68ReadyRecorder()
+        let readReleased = Atomic(false)
+        let buildGroup = DispatchGroup()
+        let callGroup = DispatchGroup()
+        defer {
+            readReleased.set(true)
+            attributesDao.releaseControlledRead()
+            _ = callGroup.wait(timeout: .now() + 15)
+            _ = buildGroup.wait(timeout: .now() + 15)
+            XCTAssertEqual(result.destroyClients(), .success, "Clients must be destroyed after releasing the read")
+        }
+
+        DispatchQueue.global().async(group: buildGroup) {
+            result.setFactory(builder.build())
+        }
+        XCTAssertEqual(buildGroup.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(defaultReadStarted.wait(timeout: .now() + 10), .success)
+        assertDummyCache(on: result.factory?.client)
+
+        globalCacheReadyFired.set(true)
+        attributesDao.arm(controlledKey: issue68AdditionalKey)
+        DispatchQueue.global().async(group: callGroup) {
+            result.createClient(matchingKey: issue68AdditionalKey)
+        }
+        XCTAssertEqual(attributesDao.controlledReadStarted.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(callGroup.wait(timeout: .now() + 10), .success)
+        guard let client = result.client else {
+            XCTFail("The additional client must be created")
+            return
+        }
+
+        let prematureReady = XCTestExpectation(description: "Ready before persistent attributes loaded")
+        prematureReady.isInverted = true
+        let cacheReadyExp = XCTestExpectation(description: "Additional client cache ready")
+        let readyExp = XCTestExpectation(description: "Additional client ready")
+        client.on(event: .sdkReadyFromCache) {
+            recorder.record(event: "cache", attributes: client.getAttributes())
+            if !readReleased.value {
+                prematureReady.fulfill()
+            }
+            cacheReadyExp.fulfill()
+        }
+        client.on(event: .sdkReady) {
+            recorder.record(event: "ready", attributes: client.getAttributes())
+            if !readReleased.value {
+                prematureReady.fulfill()
+            }
+            readyExp.fulfill()
+        }
+
+        wait(for: [prematureReady], timeout: 3)
+        readReleased.set(true)
+        attributesDao.releaseControlledRead()
+        wait(for: [cacheReadyExp, readyExp], timeout: 10)
+
+        XCTAssertEqual(recorder.events, ["cache", "ready"])
+        XCTAssertEqual(recorder.attributeSnapshots.count, 2)
+        for attributes in recorder.attributeSnapshots {
+            XCTAssertEqual(attributes as? [String: String], issue68PersistedAttributes)
+        }
+        XCTAssertEqual(attributesDao.controlledReadCount, 1)
+    }
+
+    private func observeNonBlockingCall(path: Issue68ControlledPath,
+                                        attributesDao: Issue68ControlledAttributesDao,
+                                        callGroup: DispatchGroup,
+                                        result: Issue68ControlledCallResult) {
+        let readStartedResult = attributesDao.controlledReadStarted.wait(timeout: .now() + 10)
+        XCTAssertEqual(readStartedResult, .success, "The selected persisted attribute read must start")
+        guard readStartedResult == .success else {
+            return
+        }
+
+        let earlyCallResult = callGroup.wait(timeout: .now() + 0.5)
+        XCTAssertEqual(earlyCallResult, .success,
+                       "The public call must return within 0.5 seconds while the persisted read is pending")
+
+        attributesDao.releaseControlledRead()
+        let callCompletionResult = callGroup.wait(timeout: .now() + 15)
+        XCTAssertEqual(callCompletionResult, .success, "The public call must complete within 15 seconds after release")
+        XCTAssertEqual(attributesDao.controlledReadCount, 1, "The selected persisted read must be reached exactly once")
+
+        let returnedClient: SplitClient?
+        switch path {
+        case .defaultKey:
+            XCTAssertNotNil(result.factory, "build() must return a non-nil factory")
+            returnedClient = result.factory?.client
+        case .additionalKey:
+            XCTAssertNotNil(result.client, "client(matchingKey:) must return a non-nil client")
+            returnedClient = result.client
+        }
+
+        assertDummyCache(on: returnedClient)
+    }
+
+    private func assertDummyCache(on client: SplitClient?) {
+        let attributesLoadedExp = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in
+                let attributes = client?.getAttributes()
+                return attributes?.count == 2
+                    && attributes?["source"] as? String == "persisted"
+                    && attributes?["shared"] as? String == "stored"
+            }, object: nil)
+        wait(for: [attributesLoadedExp], timeout: 15)
+
+        let attributes = client?.getAttributes()
+        XCTAssertEqual(attributes?.count, 2)
+        XCTAssertEqual(attributes?["source"] as? String, "persisted")
+        XCTAssertEqual(attributes?["shared"] as? String, "stored")
+    }
+
+    private func makeDatabase(attributesDao: AttributesDao) -> SplitDatabase {
+        let splitDatabase = TestingHelper.createTestDatabase(
+            name: "issue68-ready-from-cache-\(UUID().uuidString)", queue: dbqueue) as! CoreDataSplitDatabase
+        splitDatabase.attributesDao = attributesDao
+        splitDatabase.generalInfoDao.update(info: .flagsSpec, stringValue: Spec.flagsSpec)
+        splitDatabase.generalInfoDao.update(info: .cacheIntegrityVersion,
+                                            longValue: DefaultRolloutCacheManager.cacheIntegrityVersion)
+        return splitDatabase
+    }
+
+    private func makeBuilder(database: SplitDatabase) -> DefaultSplitFactoryBuilder {
+        let session = HttpSessionMock()
+        let requestManager = HttpRequestManagerTestDispatcher(dispatcher: buildTestDispatcher(),
+                                                              streamingHandler: buildStreamingHandler())
+        let httpClient = DefaultHttpClient(session: session, requestManager: requestManager)
+        let splitConfig = basicSplitConfig()
+        splitConfig.persistentAttributesEnabled = true
+
+        let builder = DefaultSplitFactoryBuilder()
+        _ = builder.setHttpClient(httpClient)
+        _ = builder.setReachabilityChecker(ReachabilityMock())
+        _ = builder.setTestDatabase(database)
+        _ = builder.setApiKey(IntegrationHelper.dummyApiKey)
+            .setKey(Key(matchingKey: issue68DefaultKey))
+            .setConfig(splitConfig)
+        return builder
     }
 
     private func getChanges(for hitNumber: Int) -> Data {
@@ -632,5 +855,166 @@ class ReadyFromCacheTest: XCTestCase {
         return splitConfig
     }
     
+}
+
+private enum Issue68ControlledPath {
+    case defaultKey
+    case additionalKey
+}
+
+private final class Issue68ReadyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedEvents = [String]()
+    private var recordedAttributes = [[String: Any]]()
+
+    var events: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedEvents
+    }
+
+    var attributeSnapshots: [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedAttributes
+    }
+
+    func record(event: String, attributes: [String: Any]?) {
+        lock.lock()
+        recordedEvents.append(event)
+        recordedAttributes.append(attributes ?? [:])
+        lock.unlock()
+    }
+}
+
+private final class Issue68ControlledCallResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedFactory: SplitFactory?
+    private var storedClient: SplitClient?
+
+    var factory: SplitFactory? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedFactory
+    }
+
+    var client: SplitClient? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedClient
+    }
+
+    func setFactory(_ factory: SplitFactory?) {
+        lock.lock()
+        storedFactory = factory
+        lock.unlock()
+    }
+
+    func createClient(matchingKey: String) {
+        let newClient = factory?.client(matchingKey: matchingKey)
+        lock.lock()
+        storedClient = newClient
+        lock.unlock()
+    }
+
+    func destroyClients() -> DispatchTimeoutResult {
+        lock.lock()
+        let clients = [storedFactory?.client, storedClient].compactMap { $0 }
+        lock.unlock()
+
+        let destroyGroup = DispatchGroup()
+        for client in clients {
+            destroyGroup.enter()
+            client.destroy {
+                destroyGroup.leave()
+            }
+        }
+        return destroyGroup.wait(timeout: .now() + 15)
+    }
+}
+
+private final class Issue68ControlledAttributesDao: AttributesDao, @unchecked Sendable {
+    let controlledReadStarted = DispatchSemaphore(value: 0)
+    private let controlledReadRelease = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var storedAttributes: [String: [String: Any]]
+    private var controlledKey: String?
+    private var controlledReadReleased = false
+    private var readCounts = [String: Int]()
+    private var readStartSemaphores = [String: DispatchSemaphore]()
+
+    init(persistedAttributes: [String: [String: Any]]) {
+        storedAttributes = persistedAttributes
+    }
+
+    var controlledReadCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return readCounts[controlledKey ?? ""] ?? 0
+    }
+
+    func arm(controlledKey: String) {
+        lock.lock()
+        self.controlledKey = controlledKey
+        lock.unlock()
+    }
+
+    func releaseControlledRead() {
+        lock.lock()
+        if controlledReadReleased {
+            lock.unlock()
+            return
+        }
+        controlledReadReleased = true
+        lock.unlock()
+        controlledReadRelease.signal()
+    }
+
+    func readCount(forKey userKey: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return readCounts[userKey] ?? 0
+    }
+
+    func readStartedSemaphore(forKey userKey: String) -> DispatchSemaphore {
+        lock.lock()
+        defer { lock.unlock() }
+        if let semaphore = readStartSemaphores[userKey] {
+            return semaphore
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        readStartSemaphores[userKey] = semaphore
+        return semaphore
+    }
+
+    func getBy(userKey: String) -> [String: Any]? {
+        lock.lock()
+        let attributes = storedAttributes[userKey]
+        let shouldControlRead = userKey == controlledKey
+        let readStartedSemaphore = readStartSemaphores[userKey]
+        readCounts[userKey, default: 0] += 1
+        lock.unlock()
+
+        readStartedSemaphore?.signal()
+        if shouldControlRead {
+            controlledReadStarted.signal()
+            _ = controlledReadRelease.wait(timeout: .now() + 20)
+        }
+        return attributes
+    }
+
+    func update(userKey: String, attributes: [String: Any]?) {
+        lock.lock()
+        if let attributes = attributes {
+            storedAttributes[userKey] = attributes
+        } else {
+            storedAttributes.removeValue(forKey: userKey)
+        }
+        lock.unlock()
+    }
+
+    func syncUpdate(userKey: String, attributes: [String: Any]?) {
+        update(userKey: userKey, attributes: attributes)
+    }
 }
 

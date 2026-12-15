@@ -15,6 +15,7 @@ protocol SplitEventsManager: AnyObject, Sendable {
     func start()
     func stop()
     func eventAlreadyTriggered(event: SplitEvent) -> Bool
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool
 }
 
 class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
@@ -23,22 +24,27 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     private var sdkReadyTimeStart: Int64
 
     private var subscriptions = [SplitEvent: [SplitEventTask]]()
-    private var executionTimes: [String: Int]
+    private var executionTimes: Atomic<[String: Int]>
     private var triggered: [SplitInternalEventWithMetadata]
     private let processQueue: DispatchQueue
     private let dataAccessQueue: DispatchQueue
     private var isStarted: Bool
     private let timeChecker: TimeChecker
+    private let requiresAttributesLoadedFromCache: Bool
+    private var deferredReadyMetadata: SdkReadyMetadata?
 
-    init(config: SplitClientConfig, timeChecker: TimeChecker) {
+    init(config: SplitClientConfig,
+         timeChecker: TimeChecker,
+         requiresAttributesLoadedFromCache: Bool = false) {
         self.timeChecker = timeChecker
+        self.requiresAttributesLoadedFromCache = requiresAttributesLoadedFromCache
         self.processQueue = DispatchQueue(label: "split-evt-mngr-process")
         self.dataAccessQueue = DispatchQueue(label: "split-evt-mngr-data", target: DispatchQueue.general)
         self.isStarted = false
         self.sdkReadyTimeStart = Date().unixTimestampInMiliseconds()
         self.readingRefreshTime = 300
         self.triggered = [SplitInternalEventWithMetadata]()
-        self.executionTimes = [String: Int]()
+        self.executionTimes = Atomic([String: Int]())
         registerMaxAllowedExecutionTimesPerEvent()
 
         if config.sdkReadyTimeOut > 0 {
@@ -85,11 +91,11 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     }
 
     func eventAlreadyTriggered(event: SplitEvent) -> Bool {
-        var isTriggered = false
-        processQueue.sync {
-            isTriggered = self.isTriggered(external: event)
-        }
-        return isTriggered
+        return executionTimes(for: event.toString()) == 0
+    }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        return processQueue.sync { self.executionTimes.value[event.toString()] == 0 }
     }
 
     func stop() {
@@ -108,10 +114,10 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
      */
     private func registerMaxAllowedExecutionTimesPerEvent() {
 
-        executionTimes = [ SplitEvent.sdkReady.toString(): 1,
-                           SplitEvent.sdkUpdated.toString(): -1,
-                           SplitEvent.sdkReadyFromCache.toString(): 1,
-                           SplitEvent.sdkReadyTimedOut.toString(): 1]
+        executionTimes.set([ SplitEvent.sdkReady.toString(): 1,
+                             SplitEvent.sdkUpdated.toString(): -1,
+                             SplitEvent.sdkReadyFromCache.toString(): 1,
+                             SplitEvent.sdkReadyTimedOut.toString(): 1])
     }
 
     private func isRunning() -> Bool {
@@ -143,6 +149,22 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
                 }
                 triggerSdkReadyIfNeeded(SdkReadyMetadata(lastUpdateTimestamp: lastUpdateTimestamp, isInitialCacheLoad: lastUpdateTimestamp == nil))
 
+            case .mySegmentsSyncCompleted:
+
+                // MARK: MEMBERSHIP SYNC COMPLETED
+                let isReady = isTriggered(external: .sdkReady)
+                let membershipChanged = (event.extra as? Bool) == true
+                if isReady {
+                    if membershipChanged {
+                        triggered.append(SplitInternalEventWithMetadata(.mySegmentsUpdated, metadata: event.metadata))
+                        trigger(event: SplitEventWithMetadata(type: .sdkUpdated, metadata: event.metadata))
+                    }
+                    return
+                }
+                triggered.append(SplitInternalEventWithMetadata(.mySegmentsUpdated, metadata: event.metadata))
+                triggered.append(SplitInternalEventWithMetadata(.myLargeSegmentsUpdated, metadata: event.metadata))
+                triggerSdkReadyIfNeeded(SdkReadyMetadata(lastUpdateTimestamp: nil, isInitialCacheLoad: true))
+
             case .mySegmentsLoadedFromCache, .myLargeSegmentsLoadedFromCache, .splitsLoadedFromCache, .attributesLoadedFromCache:
             
                 Logger.v("Event \(event) triggered")
@@ -158,6 +180,11 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
                     }
                     
                     trigger(event: SplitEventWithMetadata(type: .sdkReadyFromCache, metadata: SdkReadyFromCacheMetadata(lastUpdateTimestamp: lastUpdateTimestamp, isInitialCacheLoad: false)))
+                }
+                if event.type == .attributesLoadedFromCache,
+                   let metadata = deferredReadyMetadata {
+                    deferredReadyMetadata = nil
+                    triggerSdkReadyIfNeeded(metadata)
                 }
             case .splitKilledNotification:
                 // MARK: KILLED NOTIF (SDK UPDATE)
@@ -175,15 +202,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
 
     // MARK: Helper functions
     func isTriggered(external event: SplitEvent) -> Bool {
-        var triggered = false
-        dataAccessQueue.sync {
-            if let times = executionTimes[event.toString()] {
-                triggered = (times == 0)
-            } else {
-                triggered = false
-            }
-        }
-        return triggered
+        return eventAlreadyTriggered(event: event)
     }
 
     private func triggerSdkReadyIfNeeded(_ metadata: SdkReadyMetadata) {
@@ -191,6 +210,11 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
            isTriggered(internal: .splitsUpdated),
            isTriggered(internal: .myLargeSegmentsUpdated),
            !isTriggered(external: .sdkReady) {
+            if requiresAttributesLoadedFromCache,
+               !isTriggered(internal: .attributesLoadedFromCache) {
+                deferredReadyMetadata = metadata
+                return
+            }
             if !isTriggered(external: .sdkReadyFromCache) {
                 
                 // MARK: READY FROM CACHE - FRESH INSTALL
@@ -264,11 +288,7 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
 
     // MARK: Safe Data Access
     func executionTimes(for eventName: String) -> Int? {
-        var times: Int?
-        dataAccessQueue.sync {
-            times = executionTimes[eventName]
-        }
-        return times
+        return executionTimes.value[eventName]
     }
 
     func subscribe(task: SplitEventTask, to event: SplitEvent) {
@@ -289,8 +309,8 @@ class DefaultSplitEventsManager: SplitEventsManager, @unchecked Sendable {
     }
 
     private func updateExecutionTimes(for eventName: String, count: Int) {
-        dataAccessQueue.sync {
-            self.executionTimes[eventName] = count
+        executionTimes.mutate { times in
+            times[eventName] = count
         }
     }
 }

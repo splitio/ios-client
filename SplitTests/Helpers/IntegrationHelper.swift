@@ -216,6 +216,8 @@ class IntegrationHelper {
                 return "myLargeSegmentsUpdated"
             case .myLargeSegmentsLoadedFromCache:
                 return "myLargeSegmentsLoadedFromCache"
+            case .mySegmentsSyncCompleted:
+                return "mySegmentsSyncCompleted"
         }
     }
 

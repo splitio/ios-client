@@ -148,7 +148,9 @@ class DefaultClientManager: SplitClientManager, @unchecked Sendable {
 
     private func createClient(forKey key: Key) -> SplitClient {
 
-        let eventsManager = DefaultSplitEventsManager(config: config, timeChecker: timeChecker)
+        let eventsManager = DefaultSplitEventsManager(config: config,
+                                                      timeChecker: timeChecker,
+                                                      requiresAttributesLoadedFromCache: true)
         let treatmentManager = buildTreatmentManager(key: key, eventsManager: eventsManager)
 
 

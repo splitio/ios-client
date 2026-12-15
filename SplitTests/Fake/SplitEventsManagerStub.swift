@@ -18,9 +18,11 @@ class SplitEventsManagerStub: SplitEventsManager, @unchecked Sendable {
     var mySegmentsLoadedEventExp: XCTestExpectation?
     var startCalled = false
     var stopCalled = false
+    var notifyInternalEventCallback: ((SplitInternalEvent) -> Void)?
 
     func notifyInternalEvent(_ event: SplitInternalEvent) {
         notifyInternalEvent(SplitInternalEventWithMetadata(event, metadata: nil))
+        notifyInternalEventCallback?(event)
     }
          
     func notifyInternalEvent(_ event: SplitInternalEventWithMetadata) {
@@ -58,5 +60,9 @@ class SplitEventsManagerStub: SplitEventsManager, @unchecked Sendable {
 
     func eventAlreadyTriggered(event: SplitEvent) -> Bool {
         return false
+    }
+
+    func eventAlreadyTriggeredForSync(event: SplitEvent) -> Bool {
+        return eventAlreadyTriggered(event: event)
     }
 }
