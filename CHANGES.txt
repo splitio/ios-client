@@ -1,3 +1,9 @@
+3.8.4: (Dec 15, 2026)
+- Fixed a potential hang when evaluating treatments while SDK readiness events were being processed.
+- Fixed spurious SDK_UPDATE events emitted when membership synchronization completed during startup.
+- Improved SDK initialization time when certificate pinning is enabled by moving certificate-pin persistence off the calling thread.
+- Improved SDK initialization time when persistent attributes are enabled by moving attribute cache loading off the calling thread.
+
 3.8.3: (Dec 1, 2026)
 - Fixed prerequisite evaluation to include caller-supplied attributes.
 - Fixed event validation to validate the actual event type rather than the traffic type.
